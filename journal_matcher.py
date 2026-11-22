@@ -188,6 +188,19 @@ def _same_pnl(a, b, tol=0.005):
     return abs(pa - pb) <= tol
 
 
+def _entry_pnl_matches(entry_row, exit_row):
+    """Fingerprint test between an entry row and an exit leg.
+
+    An entry that a previous reconcile pass already closed carries the
+    RECOMPUTED pnl in `pnl` and the ORIGINAL recorded pnl in `pnl_recorded`.
+    The leg still carries its original recorded pnl, so the fingerprint has
+    to be tested against both — that is what makes reconcile() idempotent.
+    """
+    if _same_pnl(entry_row.get("pnl"), exit_row.get("pnl")):
+        return True
+    return _same_pnl(entry_row.get("pnl_recorded"), exit_row.get("pnl"))
+
+
 def match_entries_to_exits(rows, entries, exits):
     """Match exit legs to the entries they closed.
 
@@ -205,6 +218,10 @@ def match_entries_to_exits(rows, entries, exits):
 
     Quantity is honoured throughout: a leg consumes only what is left of the
     entry, so a partial take leaves a residual open position.
+
+    reconcile() is IDEMPOTENT: a leg that a previous pass already matched is
+    re-used as-is (via `matched_entry_row` / `matched_qty`), and a leg that
+    a previous pass already flagged as unmatched keeps that verdict.
 
     Returns (matches, unmatched, remaining):
       matches   = [(entry_idx, exit_idx, qty), ...] in exit-chronological order
@@ -229,6 +246,23 @@ def match_entries_to_exits(rows, entries, exits):
         exit_ts = _ts(row)
         exit_qty = _abs_qty(row)
 
+        # Idempotency: this leg was already adjudicated by an earlier pass.
+        prev_entry = row.get("matched_entry_row")
+        prev_qty = _num(row.get("matched_qty"), None)
+        if prev_entry is not None and prev_qty:
+            try:
+                prev_entry = int(prev_entry)
+            except (TypeError, ValueError):
+                prev_entry = None
+            if prev_entry in remaining and remaining[prev_entry] >= prev_qty:
+                matches.append((prev_entry, exit_idx, prev_qty))
+                remaining[prev_entry] -= prev_qty
+                continue
+        if row.get("unmatched_exit"):
+            unmatched.append((exit_idx, row.get("unmatched_reason")
+                              or "previously_unmatched"))
+            continue
+
         if exit_qty <= 0:
             unmatched.append((exit_idx, "zero_quantity_exit"))
             continue
@@ -237,7 +271,7 @@ def match_entries_to_exits(rows, entries, exits):
 
         # 1) P&L fingerprint: the entry this leg actually closed.
         fingerprinted = [i for i in same_symbol
-                         if _same_pnl(rows[i].get("pnl"), row.get("pnl"))
+                         if _entry_pnl_matches(rows[i], row)
                          and _usable(i, exit_ts)
                          and remaining[i] >= exit_qty]
         if fingerprinted:
@@ -360,7 +394,12 @@ def reconcile(rows):
     # ---- entries ---------------------------------------------------------
     for entry_idx in entries:
         entry = out[entry_idx]
-        recorded_pnl = _num(entry.get("pnl"), 0.0) or 0.0
+        # `pnl_recorded` holds the ORIGINAL recorded pnl. On a second pass
+        # `pnl` already carries the recomputed value, so prefer the stored
+        # original -- that is what keeps reconcile() idempotent.
+        recorded_pnl = _num(entry.get("pnl_recorded"), None)
+        if recorded_pnl is None:
+            recorded_pnl = _num(entry.get("pnl"), 0.0) or 0.0
         entry["pnl_recorded"] = recorded_pnl
         entry_px, entry_src = fill_price(entry)
         entry["entry_price"] = entry_px

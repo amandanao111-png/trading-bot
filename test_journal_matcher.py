@@ -234,6 +234,34 @@ def test_live_abbv_buy_stays_open():
     assert out[0]["closed"] is False
 
 
+def test_reconcile_is_idempotent():
+    """Re-running reconcile() on its OWN output must not change anything.
+
+    The matched ledger is written to disk and can be re-reconciled; a
+    second pass must not re-open entries or re-book P&L.
+    """
+    journal = HERE / "trade_journal.json"
+    if not journal.exists():
+        pytest.skip("trade_journal.json not present")
+    raw = json.loads(journal.read_text())
+
+    once, s1 = jm.reconcile(raw)
+    twice, s2 = jm.reconcile(once)
+    thrice, s3 = jm.reconcile(twice)
+
+    assert s1["open_position_count"] == s2["open_position_count"] == s3["open_position_count"]
+    assert s1["matched_exit_legs"] == s2["matched_exit_legs"] == s3["matched_exit_legs"]
+    assert s1["realised_pnl_total"] == pytest.approx(s2["realised_pnl_total"])
+    assert s2["realised_pnl_total"] == pytest.approx(s3["realised_pnl_total"])
+
+    def _norm(rows):
+        return [{k: v for k, v in r.items() if k != "timestamp"}
+                for r in rows]
+
+    assert _norm(once) == _norm(twice)
+    assert _norm(twice) == _norm(thrice)
+
+
 def test_live_abbv_buy_stays_open_in_the_real_journal():
     """Against the real trade_journal.json: exactly one open position."""
     journal = HERE / "trade_journal.json"

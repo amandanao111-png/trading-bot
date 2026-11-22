@@ -53,6 +53,15 @@ APCA = "https://paper-api.alpaca.markets"
 # broker truth (read-only; mirrors pnl_reconciled.py's account-truth method)
 # --------------------------------------------------------------------------
 def _load_env():
+    """Load .env, OVERRIDING any ambient value for the same key.
+
+    The .env file is the source of truth for this bot's credentials (that is
+    what run_bot.sh sources before exec'ing auto_trade.py). It must win over
+    an inherited environment value: an unrelated test module can
+    `os.environ.setdefault("ALPACA_API_KEY", "test-key")` at import time and
+    silently poison every later reader. pnl_reconciled.py uses the same
+    `load_dotenv(..., override=True)` rule.
+    """
     env = os.environ.copy()
     env_path = os.path.join(TB, ".env")
     if os.path.exists(env_path):
@@ -62,7 +71,7 @@ def _load_env():
                 if not line or line.startswith("#") or "=" not in line:
                     continue
                 key, _, val = line.partition("=")
-                env.setdefault(key.strip(), val.strip().strip('"').strip("'"))
+                env[key.strip()] = val.strip().strip('"').strip("'")
     return env
 
 
