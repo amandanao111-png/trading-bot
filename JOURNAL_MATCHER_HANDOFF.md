@@ -165,7 +165,7 @@ Pure module, no network, no writes.
 
 ## STEP 4 — TESTS
 
-`trading_bot/test_journal_matcher.py` — 11 pytest cases, all passing:
+`trading_bot/test_journal_matcher.py` — 12 pytest cases, all passing:
 
 1. simple FIFO match (entry closed, exit closed, P&L from fills)
 2. `signal_price` is never used for P&L
@@ -178,12 +178,14 @@ Pure module, no network, no writes.
 9. the live ABBV BUY stays open
 10. against the real journal: exactly one open position, no SELL row left open
 11. realised P&L vs broker truth, with the residual gap reported
+12. `reconcile()` is idempotent (passes 1, 2, 3 give identical output)
 
-Command: `venv/bin/python -m pytest test_journal_matcher.py -q` → **11 passed**.
+Command: `venv/bin/python -m pytest test_journal_matcher.py -q` → **12 passed**.
 
 Regression: `test_journal_buy_fill.py`, `test_late_fill_reconcile.py`,
 `test_pnl_reconciled.py`, `test_safety.py`, `test_rebalancing.py`,
-`test_reverse_signal.py`, `test_volume_gate.py` → **92 passed, 0 failed**.
+`test_reverse_signal.py`, `test_volume_gate.py` → **93 passed, 0 failed,
+0 skipped**.
 (pytest 9.2.0 was installed into `venv/` for this — it was not present.)
 
 ---
@@ -283,12 +285,17 @@ Files committed:
 `v7_journal.json`, `PNL_RECONCILE_HANDOFF.md`, `pnl_*.py`,
 `learned_stats.json.bak.*`, `trade_journal.json` (raw ledger, unmodified).
 
-### COMMIT HASH
+### COMMIT HASHES
 
-`a963cc3c7331942806d30a544d05c158af068dba` (in the `trading_bot/` repo,
-branch `main`).
+Three commits in the `trading_bot/` repo (branch `main`):
 
-Files in that commit:
+| Hash | What |
+|---|---|
+| `a963cc3c7331942806d30a544d05c158af068dba` | The matcher, the rebuild script, the tests, the `auto_trade.py` risk fields, `learned_stats.json`, `trade_journal_matched.json` |
+| `6a2bf2f` | docs: this handoff file (records the commit hash + restart proof) |
+| `db25c45` | fix: matcher idempotency + `.env` override (two defects found while verifying the output against itself — see below) |
+
+`a963cc3` contents:
 
 ```
  JOURNAL_MATCHER_HANDOFF.md |  305 ++++
@@ -300,6 +307,36 @@ Files in that commit:
  trade_journal_matched.json | 4052 ++++++++++++++++++++++++++++
  7 files changed, 5570 insertions(+), 31 deletions(-)
 ```
+
+`db25c45` contents:
+
+```
+ journal_matcher.py      | 43 +++++++++++++++++++++++++++++++++++++++++++++++
+ rebuild_journal.py      | 11 ++++++++++-
+ test_journal_matcher.py | 28 ++++++++++++++++
+ 3 files changed, 79 insertions(+), 3 deletions(-)
+```
+
+### Two defects found while verifying the output against itself
+
+1. **`reconcile()` was not idempotent.** Re-running it on its own output
+   (`trade_journal_matched.json`) re-opened 6 entries instead of 1: the first
+   pass overwrites the entry's `pnl` with the recomputed value, so the P&L
+   fingerprint stopped matching on the second pass. Fixed — a leg a previous
+   pass already matched is re-used via `matched_entry_row` / `matched_qty`, a
+   leg already flagged unmatched keeps that verdict, and the fingerprint also
+   tests the entry's original `pnl_recorded`. Passes 1, 2 and 3 now produce
+   byte-identical output. The committed `trade_journal_matched.json` and
+   `learned_stats.json` are unchanged by this fix (verified byte-identical).
+2. **A poisoned environment faked a broker outage.** `rebuild_journal._load_env()`
+   used `setdefault()`, so an inherited env value beat the real `.env` value.
+   `test_safety.py` does `os.environ.setdefault("ALPACA_API_KEY", "test-key")`
+   at import time and pytest imports every test module during collection, so
+   the broker reconciliation test was silently SKIPPED on a 401 rather than
+   really running. The `.env` file now overrides the ambient value, matching
+   `pnl_reconciled.py`'s `load_dotenv(..., override=True)` rule. The broker
+   IS reachable (HTTP 200 on paper-api) and the reconciliation test now really
+   runs and passes.
 
 ---
 
