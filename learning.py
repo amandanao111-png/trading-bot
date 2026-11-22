@@ -6,28 +6,237 @@ Self-learning and evolution system
 
 import json
 import os
+import sys
 from datetime import datetime, timedelta
 from collections import defaultdict
 
 JOURNAL_FILE = "/Users/amandaai/.openclaw/workspace/trading_bot/trade_journal.json"
 STATS_FILE = "/Users/amandaai/.openclaw/workspace/trading_bot/learned_stats.json"
 
+# broker_view / journal_matcher live next to this file. Put this directory on
+# the path so the broker-derived read works no matter the working directory.
+TB = os.path.dirname(os.path.abspath(__file__))
+if TB not in sys.path:
+    sys.path.insert(0, TB)
 
-def load_journal():
-    """Load trade journal"""
+# Diagnostics for the last broker-ledger read (ok / error / source).
+LAST_LEDGER = {}
+
+# Keys that only ever appear on a BROKER-derived or RECONCILED row. A row
+# carrying any of them is NOT a raw journal row and must never be written
+# back into trade_journal.json -- `save_journal()` refuses them.
+FOREIGN_ROW_KEYS = frozenset({
+    # broker_view / broker_ledger
+    "realised_pnl", "entry_order_id", "exit_order_id", "exit_fill_id",
+    "journal_matched", "journal_entry_row", "journal_exit_row",
+    "entry_signal", "legs", "entry_timestamp", "exit_timestamp",
+    # journal_matcher (reconciled journal rows)
+    "pnl_source", "open_qty", "exit_leg_rows", "matched_entry_row",
+    "matched_qty", "unmatched_exit", "unmatched_reason", "exit_pnl",
+    "exit_qty", "entry_price_source", "exit_price_source", "marker_reason",
+})
+
+
+def _num(value, default=0.0):
+    """float(value) that never raises."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _is_foreign_row(row):
+    """True for a broker-derived or reconciled row (never a raw journal row)."""
+    if not isinstance(row, dict):
+        return True
+    if row.get("source") == "broker_fill":
+        return True
+    return bool(FOREIGN_ROW_KEYS.intersection(row.keys()))
+
+
+def load_raw_journal():
+    """Load the RAW trade journal -- the only writable form of the journal.
+
+    The journal is the ONLY source of `signal` / `confidence` / `reasons`
+    and the only form that may ever be written back to disk. The
+    broker-derived truth lives in `load_trades()`; mixing the two would
+    corrupt the journal (and the journal is the live writer's only record
+    of what this bot process decided).
+    """
     if os.path.exists(JOURNAL_FILE):
         try:
             with open(JOURNAL_FILE, 'r') as f:
-                return json.load(f)
-        except:
+                rows = json.load(f)
+            if isinstance(rows, list):
+                return rows
+        except Exception:
             pass
     return []
 
 
+def load_journal():
+    """Load the trade journal as raw rows.
+
+    Kept as the public raw accessor for the consumers that need the
+    journal's own rows (`evolution.py`, `auto_trade.py`). The BROKER-derived
+    truth -- the source of quantity, price, realised P&L, position and
+    notional -- is `load_trades()`.
+    """
+    return load_raw_journal()
+
+
+def _is_phantom_row(row):
+    """True for cleanup/phantom rows: evidence, never a trade.
+
+    Mirrors `journal_matcher.is_phantom` so the raw-journal fallback
+    agrees with the reconciled view (the raw journal holds 9 phantom
+    BUY rows that the matcher classifies out).
+    """
+    if not isinstance(row, dict):
+        return False
+    if str(row.get("exit_reason") or "").upper().startswith("CLEANUP"):
+        return True
+    return "cleanup_note" in row
+
+
+def _entry_trades(rows, source):
+    """Journal ENTRY rows -> the common trade shape (one row per trade).
+
+    Only closed BUY entries with a quantity count: they are the journal's
+    one-row-per-trade view. An exit leg is the SAME trade counted twice,
+    and a phantom cleanup row is not a trade at all.
+    """
+    trades = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("type") or "").upper() != "BUY":
+            continue
+        if not row.get("closed"):
+            continue
+        if _num(row.get("qty")) <= 0:
+            continue
+        if _is_phantom_row(row):
+            continue
+        trades.append({
+            "symbol": row.get("symbol"),
+            "qty": _num(row.get("qty")),
+            "pnl": _num(row.get("pnl")),
+            "closed": True,
+            "timestamp": row.get("timestamp"),
+            "confidence": row.get("confidence"),
+            "signal": row.get("exit_reason") or row.get("signal") or "unknown",
+            "reasons": row.get("reasons") or [],
+            "source": source,
+        })
+    return trades
+
+
+def _broker_trades(trades):
+    """Broker-derived trades -> the common trade shape.
+
+    The broker owns quantity, price and realised P&L. The journal owns
+    `signal` / `confidence` / `reasons`, which arrive via the LEFT JOIN in
+    broker_view. Journal-only fields never overwrite broker numbers and
+    broker numbers are never overwritten by journal numbers.
+    """
+    out = []
+    for trade in trades or []:
+        if not isinstance(trade, dict):
+            continue
+        out.append({
+            "symbol": trade.get("symbol"),
+            "qty": _num(trade.get("qty")),
+            "pnl": _num(trade.get("realised_pnl", trade.get("pnl"))),
+            "closed": bool(trade.get("closed")),
+            "timestamp": trade.get("timestamp") or trade.get("exit_timestamp"),
+            "confidence": trade.get("confidence"),
+            "signal": trade.get("signal") or "unknown",
+            "reasons": trade.get("reasons") or [],
+            "source": "broker_ledger",
+        })
+    return out
+
+
+def _journal_trades():
+    """Fallback read: the reconciled journal, then the raw journal."""
+    global LAST_LEDGER
+    rows = load_raw_journal()
+    try:
+        import journal_matcher as jm
+    except Exception as exc:
+        LAST_LEDGER = dict(LAST_LEDGER or {})
+        LAST_LEDGER.update({"reconciled": False, "error": repr(exc)})
+        return _entry_trades(rows, "raw_journal")
+    try:
+        out, summary = jm.reconciled_view(rows)
+        trades = _entry_trades(out, "reconciled_journal")
+        if trades:
+            LAST_LEDGER = dict(LAST_LEDGER or {})
+            LAST_LEDGER.update({"reconciled": True, "reconcile": summary})
+            return trades
+    except Exception as exc:
+        LAST_LEDGER = dict(LAST_LEDGER or {})
+        LAST_LEDGER.update({"reconciled": False, "error": repr(exc)})
+    return _entry_trades(rows, "raw_journal")
+
+
+def load_trades():
+    """The BROKER-derived trade list, computed at READ TIME.
+
+    2026-11-22 (Step 4 of JOURNAL_COVERAGE_AUDIT.md): this module is in
+    the LIVE runtime path -- `auto_trade.py` imports it and calls
+    `get_optimal_confidence()` to gate every BUY. That threshold was
+    computed from the RAW journal, whose realised P&L is wrong (-$6,226
+    against the broker's +$39,176) and whose exit legs double-counted
+    every trade.
+
+    Order of preference:
+      1. `broker_view.load_view()` -- one trade per exit ORDER, broker
+         quantity/price/realised P&L, journal signal attribution LEFT
+         JOINed onto it. Rebuilt on every read (live, not a snapshot).
+      2. the RECONCILED journal (`journal_matcher.reconciled_view`).
+      3. the RAW journal's closed entries (last resort).
+
+    Never raises: a missing ledger must never stop the bot from trading.
+    `LAST_LEDGER` carries the diagnostics of the last read.
+    """
+    global LAST_LEDGER
+    try:
+        import broker_view as bv
+    except Exception as exc:
+        LAST_LEDGER = {"ok": False, "error": repr(exc)}
+        return _journal_trades()
+    try:
+        trades, _positions, summary = bv.load_view()
+    except Exception as exc:
+        LAST_LEDGER = {"ok": False, "error": repr(exc)}
+        return _journal_trades()
+    if not trades:
+        LAST_LEDGER = dict(summary or {})
+        LAST_LEDGER.setdefault("ok", False)
+        return _journal_trades()
+    LAST_LEDGER = dict(summary or {})
+    return _broker_trades(trades)
+
+
 def save_journal(journal):
-    """Save trade journal"""
+    """Save the RAW trade journal.
+
+    Only raw journal rows may be written back. A broker-derived or
+    reconciled row is REFUSED: writing one back would corrupt the
+    journal, which is the live writer's record of what this bot decided.
+    """
+    rows = list(journal or [])
+    for row in rows:
+        if _is_foreign_row(row):
+            keys = sorted(set(row.keys()) & FOREIGN_ROW_KEYS) \
+                if isinstance(row, dict) else "not-a-row"
+            raise ValueError(
+                "refusing to write a non-raw journal row "
+                f"(foreign keys: {keys})")
     with open(JOURNAL_FILE, 'w') as f:
-        json.dump(journal, f, indent=2)
+        json.dump(rows, f, indent=2)
 
 
 def load_stats():
@@ -56,8 +265,13 @@ def save_stats(stats):
 
 
 def record_trade(trade_type, symbol, qty, price, signal, confidence, reasons, pnl=0):
-    """Record a trade for learning"""
-    journal = load_journal()
+    """Record a trade for learning.
+
+    WRITE PATH: this reads and writes the RAW journal only. It must never
+    touch the broker-derived view -- that would write broker rows (or
+    reconciled rows) back into trade_journal.json and corrupt it.
+    """
+    journal = load_raw_journal()
     
     entry = {
         "timestamp": datetime.now().isoformat(),
@@ -123,21 +337,78 @@ def record_trade(trade_type, symbol, qty, price, signal, confidence, reasons, pn
     return stats
 
 
+def _decided(trades):
+    """Split trades into (wins, losses, breakeven) by BROKER P&L."""
+    wins = [t for t in trades if (t.get("pnl") or 0) > 0]
+    losses = [t for t in trades if (t.get("pnl") or 0) < 0]
+    flat = [t for t in trades if (t.get("pnl") or 0) == 0]
+    return wins, losses, flat
+
+
+def _signal_buckets(trades):
+    """Per-signal win rate, from the journal's signal attribution.
+
+    The journal is the ONLY source of `signal`; the P&L inside each bucket
+    is the BROKER's. Trades with no journal attribution (signal
+    "unknown") are EXCLUDED: there is no signal to rank them by.
+    """
+    buckets = defaultdict(lambda: {"wins": 0, "losses": 0, "total": 0, "pnl": 0.0})
+    for t in trades:
+        signal = t.get("signal")
+        if not signal or signal == "unknown":
+            continue
+        bucket = buckets[signal]
+        bucket["total"] += 1
+        bucket["pnl"] += (t.get("pnl") or 0)
+        if (t.get("pnl") or 0) > 0:
+            bucket["wins"] += 1
+        elif (t.get("pnl") or 0) < 0:
+            bucket["losses"] += 1
+    return buckets
+
+
+def _symbol_buckets(trades):
+    """Per-symbol win rate. The symbol comes from the broker's fills."""
+    buckets = defaultdict(lambda: {"wins": 0, "losses": 0, "total": 0, "pnl": 0.0})
+    for t in trades:
+        symbol = t.get("symbol")
+        if not symbol:
+            continue
+        bucket = buckets[symbol]
+        bucket["total"] += 1
+        bucket["pnl"] += (t.get("pnl") or 0)
+        if (t.get("pnl") or 0) > 0:
+            bucket["wins"] += 1
+        elif (t.get("pnl") or 0) < 0:
+            bucket["losses"] += 1
+    return buckets
+
+
 def analyze_performance():
-    """Analyze trading performance and suggest optimizations"""
-    stats = load_stats()
-    journal = load_journal()
+    """Analyze trading performance and suggest optimizations.
+
+    2026-11-22 (Step 4 of JOURNAL_COVERAGE_AUDIT.md): the numbers come
+    from the BROKER-derived trade view, not from `learned_stats.json`.
+    `learned_stats.json` is a running tally of the RAW journal, so it
+    inherits the journal's wrong P&L (-$6,563) and its phantom exit legs
+    (a trade counted twice). The broker is the source of truth for
+    quantity, price and realised P&L; the journal stays the only source
+    of `signal` / `confidence` / `reasons`.
+    """
+    trades = load_trades()
+    closed = [t for t in trades if t.get("closed")]
     
-    if stats["total_trades"] < 5:
+    if len(closed) < 5:
         return {
             "status": "learning",
             "message": "Not enough trades for analysis yet",
-            "trades": stats["total_trades"]
+            "trades": len(closed)
         }
     
-    # Calculate win rate
-    total_closed = stats["winning_trades"] + stats["losing_trades"]
-    win_rate = (stats["winning_trades"] / total_closed * 100) if total_closed > 0 else 0
+    wins, losses, flat = _decided(closed)
+    total_closed = len(wins) + len(losses)
+    win_rate = (len(wins) / total_closed * 100) if total_closed > 0 else 0
+    total_pnl = round(sum((t.get("pnl") or 0) for t in closed), 2)
     
     # Find best/worst signals
     best_signal = None
@@ -145,7 +416,7 @@ def analyze_performance():
     best_rate = 0
     worst_rate = 100
     
-    for signal, data in stats["signal_stats"].items():
+    for signal, data in _signal_buckets(closed).items():
         if data["total"] >= 3:
             rate = data["wins"] / data["total"] * 100
             if rate > best_rate:
@@ -161,7 +432,7 @@ def analyze_performance():
     best_symbol_rate = 0
     worst_symbol_rate = 100
     
-    for symbol, data in stats["symbol_stats"].items():
+    for symbol, data in _symbol_buckets(closed).items():
         if data["total"] >= 2:
             rate = data["wins"] / data["total"] * 100
             if rate > best_symbol_rate:
@@ -212,32 +483,47 @@ def analyze_performance():
     return {
         "status": "analyzed",
         "win_rate": win_rate,
-        "total_pnl": stats["total_pnl"],
+        "total_pnl": total_pnl,
         "total_trades": total_closed,
         "best_signal": best_signal,
         "worst_signal": worst_signal,
         "best_symbol": best_symbol,
         "worst_symbol": worst_symbol,
-        "suggestions": suggestions
+        "suggestions": suggestions,
+        # Diagnostics: where the numbers came from.
+        "pnl_source": LAST_LEDGER.get("source") or "unknown",
+        "trades_considered": len(closed),
+        "winning_trades": len(wins),
+        "losing_trades": len(losses),
+        "breakeven_trades": len(flat),
     }
 
 
 def get_optimal_confidence():
-    """Get optimized confidence threshold based on historical performance"""
-    stats = load_stats()
-    journal = load_journal()
+    """Get optimized confidence threshold based on historical performance.
+
+    2026-11-22 (Step 4 of JOURNAL_COVERAGE_AUDIT.md): this threshold GATES
+    EVERY LIVE BUY (`auto_trade.resolve_optimal_confidence` ->
+    `auto_trade.py:2535`, `c >= optimal_conf`). It used to be computed from
+    the RAW journal, whose realised P&L is wrong (-$6,226 vs the broker's
+    +$39,176) and whose exit legs double-counted every trade. It now
+    comes from the BROKER-derived trade view: the broker owns the P&L,
+    the journal owns the `confidence` that is LEFT JOINed onto it.
+    """
+    trades = load_trades()
     
     # Only consider closed trades
-    closed_trades = [t for t in journal if t.get("closed", False)]
+    closed_trades = [t for t in trades if t.get("closed", False)]
     
     if len(closed_trades) < 5:
         return 35  # Default
     
     # Find optimal confidence threshold
     for threshold in range(30, 60, 5):
-        trades_at_threshold = [t for t in closed_trades if t.get("confidence", 0) >= threshold]
+        trades_at_threshold = [t for t in closed_trades
+                               if (t.get("confidence") or 0) >= threshold]
         if len(trades_at_threshold) >= 3:
-            wins = sum(1 for t in trades_at_threshold if t.get("pnl", 0) > 0)
+            wins = sum(1 for t in trades_at_threshold if (t.get("pnl") or 0) > 0)
             win_rate = wins / len(trades_at_threshold)
             if win_rate >= 0.6:
                 return threshold
@@ -246,17 +532,21 @@ def get_optimal_confidence():
 
 
 def get_weekly_report():
-    """Generate weekly performance report"""
-    stats = load_stats()
-    journal = load_journal()
+    """Generate weekly performance report.
+
+    2026-11-22: same rule as the rest of the learning module -- the P&L
+    comes from the BROKER-derived trade view, the journal's signal
+    attribution is LEFT JOINed onto it.
+    """
+    trades = load_trades()
     
     # Get trades from last 7 days
     week_ago = datetime.now() - timedelta(days=7)
     recent_trades = []
     
-    for entry in journal:
+    for entry in trades:
         try:
-            trade_date = datetime.fromisoformat(entry["timestamp"])
+            trade_date = datetime.fromisoformat(str(entry.get("timestamp")))
             if trade_date >= week_ago and entry.get("closed", False):
                 recent_trades.append(entry)
         except:
@@ -265,9 +555,9 @@ def get_weekly_report():
     if not recent_trades:
         return "No closed trades this week."
     
-    wins = sum(1 for t in recent_trades if t.get("pnl", 0) > 0)
-    losses = sum(1 for t in recent_trades if t.get("pnl", 0) < 0)
-    total_pnl = sum(t.get("pnl", 0) for t in recent_trades)
+    wins = sum(1 for t in recent_trades if (t.get("pnl") or 0) > 0)
+    losses = sum(1 for t in recent_trades if (t.get("pnl") or 0) < 0)
+    total_pnl = sum((t.get("pnl") or 0) for t in recent_trades)
     win_rate = wins / len(recent_trades) * 100 if recent_trades else 0
     
     report = f"""
