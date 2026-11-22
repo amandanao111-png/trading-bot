@@ -55,6 +55,49 @@ if _HERE not in sys.path:
 # Diagnostics for the last journal reconciliation (reconciled / error).
 LAST_RECONCILE = {}
 
+# Diagnostics for the last broker-ledger view (ok / error / stale).
+LAST_LEDGER = {}
+
+
+def broker_view():
+    """The broker-derived ledger view, computed at READ TIME.
+
+    2026-11-22 (Step 3 of JOURNAL_COVERAGE_AUDIT.md): the broker owns
+    quantity, price and P&L. The journal only records the CURRENT bot
+    process's decisions, so its 214 rows cover 11.4% of the broker's
+    notional and its realised P&L (-$6,226.29) misses the +$44,921 SLV
+    campaign that never touched the journal.
+
+    `broker_view.load_view()` rebuilds the whole view on every read (the
+    same live-not-snapshot pattern as `journal_matcher.load_reconciled()`),
+    so the digest is correct for the NEXT trade too.
+
+    Never raises: a missing or broken ledger returns an empty view with
+    `LAST_LEDGER["ok"] = False`, and the caller falls back.
+    """
+    global LAST_LEDGER
+    try:
+        import broker_view as bv
+    except Exception as exc:
+        LAST_LEDGER = {"ok": False, "error": repr(exc)}
+        return [], {}, LAST_LEDGER
+    try:
+        trades, positions, summary = bv.load_view()
+        LAST_LEDGER = summary
+        return trades, positions, summary
+    except Exception as exc:
+        LAST_LEDGER = {"ok": False, "error": repr(exc)}
+        return [], {}, LAST_LEDGER
+
+
+def broker_open_positions(positions):
+    """The broker-derived open book, in the digest's position shape."""
+    try:
+        import broker_view as bv
+        return bv.open_positions(positions)
+    except Exception:
+        return {}
+
 
 def reconciled_journal_rows():
     """The trade journal as a RECONCILED view, computed at READ TIME.
@@ -367,6 +410,30 @@ def reconcile_journal_positions(journal_pos, live_pos):
     return reconciled
 
 
+def stamp_broker_timestamps(broker_pos, open_pos):
+    """Stamp open times from the broker-derived ledger (authoritative).
+
+    The ledger knows when the position was opened (the broker's fill
+    timestamp); the journal only knows when the bot wrote the row. The
+    broker wins, but only when the two agree on the direction of the
+    holding — a sign mismatch means the sources describe different things.
+    """
+    out = {}
+    for symbol, position in (open_pos or {}).items():
+        row = dict(position)
+        broker = (broker_pos or {}).get(symbol)
+        if isinstance(broker, dict):
+            try:
+                same_sign = (float(broker.get("qty") or 0) *
+                             float(row.get("qty") or 0)) >= 0
+            except (TypeError, ValueError):
+                same_sign = False
+            if same_sign and broker.get("opened_at"):
+                row["opened_at"] = broker["opened_at"]
+        out[symbol] = row
+    return out
+
+
 def main():
     live = live_allocation()
     processes = find_bot_processes()
@@ -382,16 +449,25 @@ def main():
 
     # Open positions: Alpaca is the book of record. A successful response
     # with zero positions means the book is flat; only an unavailable live
-    # API may use the journal fallback. The journal is capped, so a missing
-    # earlier BUY can otherwise derive a phantom negative position.
+    # API may use a fallback. The fallback is the BROKER-DERIVED ledger
+    # (Step 3 of JOURNAL_COVERAGE_AUDIT.md): the journal is capped and only
+    # ever recorded the current bot process's decisions, so it can neither
+    # prove a position is open nor describe the whole book. The journal is
+    # the LAST resort, and it is still used for the open timestamp only.
+    _, broker_pos_raw, ledger = broker_view()
+    broker_pos = broker_open_positions(broker_pos_raw)
     if live is not None:
         open_pos = open_positions_from_live(live)
+    elif broker_pos:
+        open_pos = dict(broker_pos)
     else:
         open_pos = derive_open_positions()
     # Stamp each live position with its open time from the journal only when
     # the two sources agree on the direction of the holding.
     journal_pos = derive_open_positions()
     open_pos = reconcile_journal_positions(journal_pos, open_pos)
+    # The broker's own fill timestamp is the authoritative open time.
+    open_pos = stamp_broker_timestamps(broker_pos, open_pos)
 
     # Allocation: prefer the live Alpaca book. The weekly report file is
     # only a fallback, and only when it does not predate the newest open
@@ -509,6 +585,42 @@ def main():
             )
     else:
         out.append("- (none open)")
+    out.append("")
+
+    # P&L comes from the BROKER-derived ledger, never from the raw journal:
+    # the journal covers 11.4% of the broker's notional and its realised
+    # P&L misses the +$44,921 SLV campaign that never touched it.
+    out.append("## P&L (broker-derived)")
+    if ledger.get("ok"):
+        out.append(f"- Source: {ledger.get('source')} — generated "
+                   f"{ledger.get('generated_at')}")
+        out.append(f"- Realised P&L (FIFO over broker fills): "
+                   f"${ledger.get('realised_pnl', 0):,.2f}")
+        if ledger.get("cash_pnl") is not None:
+            out.append(f"- Cash P&L (sum sells - sum buys): "
+                       f"${ledger['cash_pnl']:,.2f}")
+        if ledger.get("fees") is not None:
+            out.append(f"- Fees: ${ledger['fees']:,.2f}")
+        if ledger.get("net_cash_pnl") is not None:
+            out.append(f"- Net cash P&L (broker's own figure): "
+                       f"${ledger['net_cash_pnl']:,.2f}")
+        if ledger.get("open_lot_cost_basis") is not None:
+            out.append(f"- Open-lot cost basis: "
+                       f"${ledger['open_lot_cost_basis']:,.2f}")
+        if ledger.get("notional"):
+            out.append(f"- Notional traded (both sides): ${ledger['notional']:,.2f}")
+        join = ledger.get("journal_join") or {}
+        out.append(f"- Journal attribution: "
+                   f"{join.get('trades_with_journal_signal')} of "
+                   f"{join.get('trades')} broker trades carry journal signal "
+                   f"metadata (the rest have none)")
+        if ledger.get("stale"):
+            out.append("- ⚠️ the ledger predates the newest journal row — "
+                       "refresh with `venv/bin/python3 broker_ledger.py`")
+    else:
+        out.append(f"- (broker ledger unavailable: "
+                   f"{ledger.get('error') or 'not generated'}) — refresh with "
+                   f"`venv/bin/python3 broker_ledger.py`")
     out.append("")
 
     # Per-symbol evolution multipliers. These are NOT positions -- they are

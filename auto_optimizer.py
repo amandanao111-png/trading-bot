@@ -31,6 +31,9 @@ LOOKBACK_DAYS = 14         # Only look at last 14 days of trades
 # Diagnostics for the last journal reconciliation (reconciled / error).
 LAST_RECONCILE = {}
 
+# Diagnostics for the last broker-ledger view (ok / error / stale).
+LAST_LEDGER = {}
+
 
 def load_journal():
     """The trade journal as a RECONCILED view, computed at READ TIME.
@@ -68,6 +71,42 @@ def load_journal():
     except Exception as exc:
         LAST_RECONCILE = {"reconciled": False, "error": repr(exc)}
         return rows
+
+
+def load_trades():
+    """The broker-derived trade view, computed at READ TIME.
+
+    2026-11-22 (Step 3 of JOURNAL_COVERAGE_AUDIT.md): the optimiser's
+    realised P&L must come from the BROKER. The journal is the ledger of
+    the current bot process only — 214 rows, 11.4% of the broker's
+    notional — so it cannot answer "what did this account realise?".
+
+    `broker_view.load_view()` rebuilds the whole view on every read (the
+    same live-not-snapshot pattern as `journal_matcher.load_reconciled()`),
+    from the broker's fills plus the journal's signal metadata. The
+    journal is still the ONLY source of `signal` / `confidence` /
+    `reasons`; the broker is the source of quantity, price and P&L.
+
+    Falls back to the reconciled journal when the ledger artifact is
+    missing or unreadable: a missing ledger must never stop the optimiser
+    from running.
+    """
+    global LAST_LEDGER
+    try:
+        import broker_view as bv
+    except Exception as exc:
+        LAST_LEDGER = {"ok": False, "error": repr(exc)}
+        return load_journal()
+    try:
+        trades, _positions, summary = bv.load_view()
+        if not trades:
+            LAST_LEDGER = summary
+            return load_journal()
+        LAST_LEDGER = summary
+        return trades
+    except Exception as exc:
+        LAST_LEDGER = {"ok": False, "error": repr(exc)}
+        return load_journal()
 
 
 def get_recent_trades(journal, lookback_days=14):
@@ -227,21 +266,27 @@ Wins: {wins} | Losses: {losses}
 
 
 def main():
-    journal = load_journal()
-    recent_trades = get_recent_trades(journal, LOOKBACK_DAYS)
+    # The broker-derived ledger is the source of realised P&L, positions and
+    # notional; the journal is the source of the signal attribution that is
+    # LEFT JOINed onto it. Falls back to the reconciled journal.
+    trades = load_trades()
+    recent_trades = get_recent_trades(trades, LOOKBACK_DAYS)
     current_config = load_current_config()
-    
+
     sig_stats = analyze_signal_stats(recent_trades)
     sym_stats = analyze_symbol_stats(recent_trades)
     changes, new_blacklist = apply_auto_adjustments(sig_stats, sym_stats, current_config)
-    
+
     report = generate_report(recent_trades, sig_stats, sym_stats, changes, LOOKBACK_DAYS)
     print(report)
-    
+
     # Save changes to auto_config.json
     config_update = {
         'last_run': datetime.now().isoformat(),
         'trades_analyzed': len(recent_trades),
+        'pnl_source': 'broker_ledger' if LAST_LEDGER.get('ok') else 'trade_journal',
+        'ledger_generated_at': LAST_LEDGER.get('generated_at'),
+        'realised_pnl_broker': LAST_LEDGER.get('realised_pnl'),
         'changes_made': len(changes),
         'changes': changes,
         'new_blacklist': new_blacklist
