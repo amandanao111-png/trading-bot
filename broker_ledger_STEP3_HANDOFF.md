@@ -3,7 +3,8 @@
 **Date:** 2026-11-22 · **Scope:** read-only against the Alpaca paper account (GET only).
 **Implements:** Step 3 of `JOURNAL_COVERAGE_AUDIT.md` §5 — *"report from the broker"*.
 
-> **Status: DONE.** Code commit: *(filled in below after the commit)*.
+> **Status: DONE.** Code commit: **`15744e0`** — *"trading bot: report realised P&L,
+> positions and notional from the broker"*.
 > The working tree is green: **122 passed + 7 subtests** (baseline was 114 + 7;
 > the 8 new tests are in `test_broker_view.py`).
 
