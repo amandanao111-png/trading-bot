@@ -494,6 +494,40 @@ def load_journal(path=JOURNAL):
     return data if isinstance(data, list) else []
 
 
+def reconciled_view(rows):
+    """Return a RECONCILED view of ``rows``, never raising.
+
+    This is the read-time entry point for every consumer that treats the
+    journal as a book (bot_status_digest.derive_open_positions,
+    auto_optimizer.load_journal). The agreement with the broker must be
+    LIVE: computed from the raw journal on every read, so it holds for the
+    next trade and not just for today's file.
+
+    On any failure the RAW rows are returned unchanged — a matcher bug must
+    never take down the digest or the optimiser. The caller gets a summary
+    with ``reconciled: False`` and an ``error`` to log.
+
+    Returns (rows, summary).
+    """
+    if not isinstance(rows, list):
+        return rows, {"reconciled": False, "error": "not a list"}
+    try:
+        out, summary = reconcile(rows)
+    except Exception as exc:                      # pragma: no cover - safety
+        return rows, {"reconciled": False, "error": repr(exc)}
+    summary["reconciled"] = True
+    return out, summary
+
+
+def load_reconciled(path=JOURNAL):
+    """Load the raw journal and return (reconciled_rows, summary)."""
+    try:
+        rows = load_journal(path)
+    except Exception as exc:                      # pragma: no cover - safety
+        return [], {"reconciled": False, "error": repr(exc)}
+    return reconciled_view(rows)
+
+
 def main():
     rows = load_journal()
     corrected, summary = reconcile(rows)

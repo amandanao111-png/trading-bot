@@ -38,12 +38,56 @@ Run on cron:   03:09 daily, before morning-ideas
 import json
 import os
 import re
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 WORKSPACE = Path("/Users/amandaai/.openclaw/workspace")
 DASH = WORKSPACE / "dashboard"
 TODAY = datetime.now().strftime("%Y-%m-%d")
+
+# journal_matcher lives next to this file. Put it on the path so the
+# reconciled view is available no matter the working directory.
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+# Diagnostics for the last journal reconciliation (reconciled / error).
+LAST_RECONCILE = {}
+
+
+def reconciled_journal_rows():
+    """The trade journal as a RECONCILED view, computed at READ TIME.
+
+    2026-11-22: the raw journal writes every SELL exit leg with
+    ``closed=False`` (``learning.record_trade()``), so each exit looked like
+    an OPEN position to this digest's book arithmetic. The raw journal
+    derived an EMPTY book while the broker held ABBV +2.
+
+    The reconciliation is done here, on freshly loaded rows, so the digest
+    agrees with the broker for the NEXT trade too — not just for the
+    snapshot taken on 2026-11-22. trade_journal_matched.json is only an
+    audit artifact; correctness never depends on it.
+
+    Falls back to the RAW rows if the matcher cannot be imported or fails:
+    a matcher bug must never take the digest down.
+    """
+    global LAST_RECONCILE
+    rows = read_json(WORKSPACE / "trading_bot" / "trade_journal.json", [])
+    if not isinstance(rows, list):
+        return rows
+    try:
+        import journal_matcher
+    except Exception as exc:
+        LAST_RECONCILE = {"reconciled": False, "error": repr(exc)}
+        return rows
+    try:
+        out, summary = journal_matcher.reconciled_view(rows)
+        LAST_RECONCILE = summary
+        return out
+    except Exception as exc:
+        LAST_RECONCILE = {"reconciled": False, "error": repr(exc)}
+        return rows
 
 
 def read_json(path: Path, default=None):
@@ -153,8 +197,23 @@ def derive_open_positions():
 
     Verified 2026-11-12: this reproduces Alpaca's /v2/positions exactly
     (AAPL 1 @ 354.83, BAC 53 @ 50.71, NVDA 5 @ 174.43).
+
+    2026-11-22: the rows are RECONCILED at read time (see
+    reconciled_journal_rows). On the raw journal this returned an EMPTY book
+    while the broker held ABBV +2, because every SELL exit leg is written
+    with ``closed=False`` and the arithmetic below then netted the live
+    entry away against its own exit.
+
+    On reconciled rows the arithmetic is:
+      * a BUY contributes its RESIDUAL quantity (``open_qty``), so a
+        partially exited position is counted once, at the size it is still
+        held, and a fully exited one contributes nothing;
+      * a reconciled exit leg contributes NOTHING — the quantity it closed
+        is already netted out of its entry's ``open_qty``, and counting it
+        again would double-count;
+      * a legacy (non-reconciled) row keeps the original arithmetic.
     """
-    rows = read_json(WORKSPACE / "trading_bot" / "trade_journal.json", [])
+    rows = reconciled_journal_rows()
     if not isinstance(rows, list):
         return {}
     books = {}
@@ -172,11 +231,19 @@ def derive_open_positions():
         book = books.setdefault(sym, {"qty": 0.0, "cost": 0.0, "opened_at": None})
         kind = r.get("type")
         if kind == "BUY":
-            book["qty"] += qty
-            book["cost"] += qty * price
+            # A reconciled entry carries the residual quantity it still
+            # holds in open_qty (0 once it is fully exited).
+            add_qty = float(r.get("open_qty") or 0) if "open_qty" in r else qty
+            book["qty"] += add_qty
+            book["cost"] += add_qty * price
             if not r.get("closed"):
                 book["opened_at"] = r.get("timestamp")
         elif kind in ("SELL", "EXIT", "CLOSE"):
+            # A reconciled exit leg has already been netted out of the
+            # open_qty of the entry it closed. Counting it again would
+            # double-count the exit, and it must not mark the book flat.
+            if "matched_entry_row" in r or r.get("unmatched_exit"):
+                continue
             book["qty"] -= qty
             book["cost"] -= qty * price
         if r.get("closed"):

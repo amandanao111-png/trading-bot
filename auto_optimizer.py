@@ -17,21 +17,57 @@ JOURNAL_FILE = f"{WORK_DIR}/trade_journal.json"
 V6_STATS = f"{WORK_DIR}/v6_stats.json"
 AUTO_CONFIG = f"{WORK_DIR}/auto_config.json"
 
+# journal_matcher lives next to this file. Put it on the path so the
+# reconciled view is available no matter the working directory.
+if WORK_DIR not in sys.path:
+    sys.path.insert(0, WORK_DIR)
+
 # Thresholds for auto-adjustment
 MIN_SIGNAL_WR = 0.45       # Disable signal if WR drops below 45%
 MIN_SYMBOL_WR = 0.40       # Blacklist symbol if WR drops below 40%
 MIN_TRADES_FOR_STATS = 5   # Need at least 5 trades before acting
 LOOKBACK_DAYS = 14         # Only look at last 14 days of trades
 
+# Diagnostics for the last journal reconciliation (reconciled / error).
+LAST_RECONCILE = {}
+
 
 def load_journal():
+    """The trade journal as a RECONCILED view, computed at READ TIME.
+
+    2026-11-22: `learning.record_trade()` writes every SELL exit leg with
+    ``closed=False``, so the raw journal contains phantom exit legs that
+    the optimiser counted as real trades inside its 14-day window. The
+    reconciliation is done here, on freshly loaded rows, so the optimiser
+    sees a clean ledger for the NEXT trade too — not just for the snapshot
+    taken on 2026-11-22. trade_journal_matched.json is only an audit
+    artifact; correctness never depends on it.
+
+    Falls back to the RAW rows if the matcher cannot be imported or fails:
+    a matcher bug must never stop the optimiser from running.
+    """
+    global LAST_RECONCILE
+    rows = []
     if os.path.exists(JOURNAL_FILE):
         try:
             with open(JOURNAL_FILE, 'r') as f:
-                return json.load(f)
-        except:
+                loaded = json.load(f)
+            if isinstance(loaded, list):
+                rows = loaded
+        except Exception:
             pass
-    return []
+    try:
+        import journal_matcher
+    except Exception as exc:
+        LAST_RECONCILE = {"reconciled": False, "error": repr(exc)}
+        return rows
+    try:
+        out, summary = journal_matcher.reconciled_view(rows)
+        LAST_RECONCILE = summary
+        return out
+    except Exception as exc:
+        LAST_RECONCILE = {"reconciled": False, "error": repr(exc)}
+        return rows
 
 
 def get_recent_trades(journal, lookback_days=14):
