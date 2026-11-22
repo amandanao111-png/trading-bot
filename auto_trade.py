@@ -1587,20 +1587,49 @@ def resolve_buy_fill_price(signal_price, fill_info):
 
 def build_buy_journal_row(symbol, qty, signal_price, signal, confidence, reasons,
                            fill_info=None, order_id=None, timestamp=None,
-                           announced=True):
+                           announced=True, stop=None, is_short=False):
     """Build the trade_journal.json BUY row for a filled entry.
 
     Mirrors the SELL row shape (filled_avg_price / fill_price / announced)
     and keeps the original decision price in `signal_price` so nothing is
     lost when the fill price differs.
+
+    2026-11-22: the row now also carries the two risk facts a journal needs
+    to be a usable risk record and not just a trade log:
+
+      * ``entry_price`` — the REAL fill price (what Alpaca charged). Same
+        number as ``price``, but named explicitly so every consumer reads
+        it the same way and nobody has to guess whether ``price`` is the
+        decision price or the fill.
+      * ``stop`` — the stop the bot is ACTUALLY carrying on this position.
+        The exit path (check_exit) enforces a hard stop at
+        ``-STOP_LOSS_PCT`` from the position's average price, so the live
+        stop is ``fill * (1 - STOP_LOSS_PCT)`` for a long
+        (``* (1 + STOP_LOSS_PCT)`` for a short). A caller may pass an
+        explicit ``stop`` to override.
+
+    Neither field changes order or execution behaviour — they only make the
+    journal row describe the position the bot actually holds.
     """
     price, filled_avg_price, fill_price = resolve_buy_fill_price(signal_price, fill_info)
+    entry_price = price
+    if stop is None:
+        try:
+            base = float(price)
+        except (TypeError, ValueError):
+            base = None
+        if base:
+            stop = base * ((1 + STOP_LOSS_PCT) if is_short else (1 - STOP_LOSS_PCT))
+        else:
+            stop = None
     row = {
         "timestamp": timestamp or datetime.now().isoformat(),
         "type": "BUY",
         "symbol": symbol,
         "qty": qty,
         "price": price,
+        "entry_price": entry_price,
+        "stop": stop,
         "signal_price": signal_price,
         "filled_avg_price": filled_avg_price,
         "fill_price": fill_price,
@@ -1617,16 +1646,20 @@ def build_buy_journal_row(symbol, qty, signal_price, signal, confidence, reasons
 
 
 def record_buy_journal_row(symbol, qty, signal_price, signal, confidence, reasons,
-                           fill_info=None, order_id=None, announced=True):
+                           fill_info=None, order_id=None, announced=True,
+                           stop=None, is_short=False):
     """Append the BUY journal row for a filled entry and return the row.
 
     `price` is the ACTUAL fill price (see resolve_buy_fill_price); the
     signal price is kept in `signal_price`. Falls back to the signal price
     when the fill price is unknown, so the row is never null/0.
+
+    `entry_price` (the real fill) and `stop` (the live stop) are recorded
+    too — see build_buy_journal_row.
     """
     row = build_buy_journal_row(symbol, qty, signal_price, signal, confidence,
                                 reasons, fill_info=fill_info, order_id=order_id,
-                                announced=announced)
+                                announced=announced, stop=stop, is_short=is_short)
     before = len(_journal_rows())
     try:
         record_trade("BUY", symbol, qty, row["price"], signal, confidence,
@@ -1639,6 +1672,8 @@ def record_buy_journal_row(symbol, qty, signal_price, signal, confidence, reason
         # record_trade() appended the row; enrich it with the fill fields.
         new = rows[before]
         new["price"] = row["price"]
+        new["entry_price"] = row["entry_price"]
+        new["stop"] = row["stop"]
         new["signal_price"] = row["signal_price"]
         new["filled_avg_price"] = row["filled_avg_price"]
         new["fill_price"] = row["fill_price"]

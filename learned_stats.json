@@ -1,26 +1,60 @@
 {
-  "total_trades": 75,
-  "winning_trades": 30,
-  "losing_trades": 42,
-  "total_pnl": -6039.010866999997,
+  "total_trades": 79,
+  "winning_trades": 31,
+  "losing_trades": 48,
+  "breakeven_trades": 0,
+  "total_pnl": -6563.347599000002,
+  "open_positions": 1,
   "signal_stats": {
     "BUY": {
-      "total": 71,
-      "wins": 30,
-      "losses": 41
+      "total": 67,
+      "wins": 28,
+      "losses": 39,
+      "pnl": -6206.641574000001
     },
-    "HARD_STOP": {
+    "STOP_LOSS": {
       "total": 1,
       "wins": 0,
-      "losses": 1
+      "losses": 1,
+      "pnl": -533.6831999999995
+    },
+    "PARTIAL_TAKE_50%": {
+      "total": 1,
+      "wins": 0,
+      "losses": 1,
+      "pnl": -121.03998100000148
+    },
+    "SELL": {
+      "total": 2,
+      "wins": 1,
+      "losses": 1,
+      "pnl": 558.9658559999992
+    },
+    "HARD_STOP": {
+      "total": 4,
+      "wins": 0,
+      "losses": 4,
+      "pnl": -262.64030000000025
+    },
+    "RSI_EXIT": {
+      "total": 2,
+      "wins": 2,
+      "losses": 0,
+      "pnl": 11.154999999999895
+    },
+    "REVERSE_SIGNAL": {
+      "total": 2,
+      "wins": 0,
+      "losses": 2,
+      "pnl": -9.463399999999922
     }
   },
   "symbol_stats": {
     "AAPL": {
-      "total": 2,
-      "wins": 1,
-      "losses": 1,
-      "pnl": 93.33399999999955
+      "total": 4,
+      "wins": 2,
+      "losses": 2,
+      "pnl": 97.29899999999952
     },
     "MA": {
       "total": 3,
@@ -80,7 +114,7 @@
       "total": 3,
       "wins": 2,
       "losses": 1,
-      "pnl": -45.00009999999784
+      "pnl": -38.26009999999792
     },
     "IWM": {
       "total": 3,
@@ -143,10 +177,10 @@
       "pnl": -437.83999800000106
     },
     "SLV": {
-      "total": 3,
-      "wins": 2,
-      "losses": 1,
-      "pnl": 270.280707000002
+      "total": 4,
+      "wins": 1,
+      "losses": 3,
+      "pnl": -206.18732500000175
     },
     "XLV": {
       "total": 1,
@@ -161,16 +195,16 @@
       "pnl": -380.7599849999997
     },
     "ABBV": {
-      "total": 1,
+      "total": 2,
       "wins": 0,
-      "losses": 1,
-      "pnl": -147.5
+      "losses": 2,
+      "pnl": -160.32000000000005
     },
     "BAC": {
-      "total": 3,
-      "wins": 2,
-      "losses": 1,
-      "pnl": 336.1065100000007
+      "total": 5,
+      "wins": 3,
+      "losses": 2,
+      "pnl": 333.8331100000007
     },
     "META": {
       "total": 2,
@@ -209,10 +243,10 @@
       "pnl": 15.266999999999996
     },
     "QQQ": {
-      "total": 3,
+      "total": 4,
       "wins": 2,
-      "losses": 1,
-      "pnl": 578.8299900000022
+      "losses": 2,
+      "pnl": 535.349690000002
     }
   },
   "optimizations": []
