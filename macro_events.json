@@ -160,6 +160,26 @@
       "block_after_min": 0,
       "block_first_open_min": 45,
       "note": "November MBOS, released 08:30 ET (per the Philadelphia Fed release calendar) - also one hour before the open. Headline index plus the Prices Paid and New Orders sub-indexes move the rates complex. VERIFY the consensus."
+    },
+    {
+      "name": "PCE price index (Oct)",
+      "date": "2026-11-25",
+      "time_et": "08:30",
+      "impact": "high",
+      "block_before_min": 30,
+      "block_after_min": 0,
+      "block_first_open_min": 45,
+      "note": "Personal Income and Outlays, October 2026 - BEA release schedule (bea.gov/news/schedule) confirms 25 Nov 08:30 ET. Released one hour BEFORE the 09:30 open, so the reaction lands AT the open - same shape as the CPI entry. Binary for the Dec FOMC: the 18 Nov minutes put ~all officials at a 25bp HIKE in Dec (FedWatch ~95%), so this print reprices the rate path the book trades on."
+    },
+    {
+      "name": "S&P Global Flash US PMI (Nov)",
+      "date": "2026-11-23",
+      "time_et": "09:45",
+      "impact": "medium",
+      "block_before_min": 15,
+      "block_after_min": 30,
+      "block_first_open_min": 0,
+      "note": "Flash US PMI for November, released 09:45 ET (S&P Global ships the flash on the 23rd: 23 Oct, 23 Jun, 21 Aug 2026). 15 minutes AFTER the open, so the reaction window is mid-session, not at the open - block_before 15 / block_after 30 covers the print and the half hour after it, which is the bot's first entry cycle of the day."
     }
   ]
 }
