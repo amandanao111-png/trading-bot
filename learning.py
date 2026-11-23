@@ -150,6 +150,14 @@ def _broker_trades(trades):
             "pnl": _num(trade.get("realised_pnl", trade.get("pnl"))),
             "closed": bool(trade.get("closed")),
             "timestamp": trade.get("timestamp") or trade.get("exit_timestamp"),
+            # 2026-11-23 (EVOLUTION_HANDOFF.md): the broker's OWN entry and
+            # exit stamps, carried through additively so a consumer can
+            # measure hold time from broker truth. `timestamp` above is the
+            # exit stamp; these two are the pair. Purely additive -- no
+            # existing key changes meaning, and the write path
+            # (`record_trade` / `save_journal`) is untouched.
+            "entry_timestamp": trade.get("entry_timestamp"),
+            "exit_timestamp": trade.get("exit_timestamp"),
             "confidence": trade.get("confidence"),
             "signal": trade.get("signal") or "unknown",
             "reasons": trade.get("reasons") or [],
