@@ -26,8 +26,10 @@ Safety rules baked into this module
   own in-process hard stop sells the shares first, the resting stop is
   cancelled by the broker instead of opening a short position.
 
-Nothing in this module is imported by ``auto_trade.py``; it is a standalone
-operator tool.
+This module is a standalone operator tool AND the broker-side HTTP helper
+used by ``auto_trade.py`` (see ``cancel_protective_stops_for_symbol``): the
+bot must be able to take its OWN protective stop back off the book before it
+can place an exit, so the HTTP lives here and ``auto_trade.py`` only calls it.
 """
 
 from __future__ import annotations
@@ -55,6 +57,15 @@ _ENV_CANDIDATES = (_HERE.parent / ".env", _HERE / ".env")
 # Alpaca order types we are willing to emit.
 ALLOWED_ORDER_TYPES = {"stop", "stop_limit"}
 ALLOWED_TIME_IN_FORCE = {"day", "gtc"}
+
+# The order types a broker-side PROTECTIVE stop may use.  A protective stop
+# is recognised by its shape, not by where it came from: sell side, one of
+# these types, and the sell-to-close intent.
+PROTECTIVE_STOP_TYPES = {"stop", "stop_limit"}
+
+# An order in one of these states is finished - it can no longer reserve
+# shares, so it is never a candidate for cancellation.
+TERMINAL_ORDER_STATUSES = {"filled", "canceled", "expired", "rejected"}
 
 
 class ProtectiveStopError(RuntimeError):
@@ -380,6 +391,99 @@ def cancel_protective_stop(order_id, client=None, live=False,
     result["order"] = client.cancel_order(order_id)
     result["status"] = (result["order"] or {}).get("status")
     return result
+
+
+# --------------------------------------------------------------------------
+# taking a protective stop back off the book (used by the bot's exit path)
+# --------------------------------------------------------------------------
+def find_protective_stops(orders, symbol=None):
+    """Return the protective stops found in ``orders`` (a list of order dicts).
+
+    A protective stop is recognised by its SHAPE, never by who placed it:
+
+    * ``side == "sell"``  - a buy is an entry, never a stop;
+    * ``type`` in {stop, stop_limit};
+    * ``position_intent == "sell_to_close"`` - it can only ever close a long.
+
+    ``symbol`` (optional) restricts the result to one symbol; without it every
+    protective stop in ``orders`` is returned.
+
+    Terminal orders (filled/canceled/expired/rejected) are skipped: they can
+    no longer reserve shares.
+    """
+    wanted = str(symbol or "").strip().upper() or None
+    out = []
+    for order in (orders or []):
+        if not isinstance(order, dict):
+            continue
+        if str(order.get("status", "") or "").lower() in TERMINAL_ORDER_STATUSES:
+            continue
+        if str(order.get("side", "") or "").lower() != "sell":
+            continue
+        if str(order.get("type", "") or "").lower() not in PROTECTIVE_STOP_TYPES:
+            continue
+        if str(order.get("position_intent", "") or "").lower() != "sell_to_close":
+            continue
+        if wanted and str(order.get("symbol", "") or "").strip().upper() != wanted:
+            continue
+        out.append(order)
+    return out
+
+
+def cancel_protective_stops_for_symbol(symbol, client=None, live=False,
+                                       base_url=PAPER_BASE_URL, logger=None):
+    """Cancel every resting protective stop that protects ``symbol``.
+
+    This is the exit path's counterpart to :func:`place_protective_stop`: a
+    resting protective stop RESERVES the shares it covers, so the broker
+    reports ``qty_available=0`` for the position and rejects the bot's own
+    ``reduce_only`` exit sell with 403 "insufficient qty available".  The bot
+    therefore has to take its own stop off the book before it can exit.
+
+    Only protective stops for THIS symbol are touched - a buy, another
+    symbol's order, or any non-protective order is never cancelled.
+
+    Returns a list of result dicts (one per protective stop found), each with
+    ``symbol``, ``order_id``, ``stop_price``, ``status`` and, on failure,
+    ``error``.  A failed cancel is reported, never raised: the caller still
+    attempts the exit.
+    """
+    symbol = str(symbol or "").strip().upper()
+    if not symbol:
+        raise ProtectiveStopError("symbol is required")
+
+    client = client or AlpacaClient(base_url=base_url)
+
+    open_orders = client.get_open_orders(symbol)
+    stops = find_protective_stops(open_orders, symbol)
+
+    results = []
+    for order in stops:
+        order_id = order.get("id")
+        record = {
+            "symbol": symbol,
+            "order_id": order_id,
+            "stop_price": order.get("stop_price"),
+            "qty": order.get("qty"),
+            "mode": "live" if live else "dry-run",
+        }
+        if not live:
+            record["status"] = "dry-run"
+            results.append(record)
+            if logger:
+                logger(record)
+            continue
+        try:
+            response = client.cancel_order(order_id)
+            record["status"] = (response or {}).get("status", "canceled")
+            record["order"] = response
+        except Exception as exc:
+            record["status"] = "failed"
+            record["error"] = str(exc)
+        results.append(record)
+        if logger:
+            logger(record)
+    return results
 
 
 # --------------------------------------------------------------------------

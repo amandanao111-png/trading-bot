@@ -55,6 +55,28 @@ try:
 except Exception:  # pragma: no cover
     _evaluate_volume = None
 
+# Broker-side protective stops (protective_stop.py, added 2026-11-23).
+#
+# A resting protective stop RESERVES the shares it covers: Alpaca then
+# reports qty_available=0 for the position and REJECTS the bot's own
+# reduce_only exit sell with 403 "insufficient qty available".  Observed
+# 2026-11-23 on ABBV (order cfde8df7-..., qty=2 @ 288.14): while that stop
+# rested, PARTIAL_TAKE / TAKE_PROFIT / TRAILING_STOP and the bot's own
+# HARD_STOP could not execute at all.
+#
+# So before the bot places an exit sell it must take its OWN protective
+# stop off the book first.  The HTTP lives in protective_stop.py — nothing
+# is duplicated here.  The import is guarded: a missing or broken helper
+# must never take the trading loop down.
+try:
+    from protective_stop import (
+        AlpacaClient as _ProtectiveStopClient,
+        cancel_protective_stops_for_symbol as _cancel_protective_stops_for_symbol,
+    )
+except Exception:  # pragma: no cover
+    _ProtectiveStopClient = None
+    _cancel_protective_stops_for_symbol = None
+
 # Telegram announcements for trade events.
 # Defect fix (2026-11-12): the only Telegram call in this file was
 # `send_telegram(alert_msg)` — a function that is defined nowhere in the
@@ -2093,6 +2115,78 @@ def place_order_chunked(symbol, qty, side, price, reduce_only=False, max_attempt
     return covered > 0
 
 
+def protective_stop_client():
+    """Return an Alpaca client for the broker-side protective stop helper.
+
+    Uses the bot's own credentials and its PAPER base URL.  Returns None
+    when the helper module is unavailable or the client cannot be built -
+    the caller then simply skips the protective-stop cancel (and the exit
+    is attempted anyway).
+    """
+    client_cls = globals().get("_ProtectiveStopClient")
+    if client_cls is None:
+        return None
+    try:
+        return client_cls(base_url=BASE_URL, key=API_KEY, secret=SECRET_KEY)
+    except Exception as e:
+        print(f"   ⚠️ Protective-stop client unavailable: {e}")
+        return None
+
+
+def cancel_protective_stops_before_exit(symbol, client=None):
+    """Cancel this symbol's resting protective stop(s) before an exit sell.
+
+    Why this is needed (2026-11-23): a resting broker-side protective stop
+    RESERVES the shares it covers.  Alpaca then reports ``qty_available=0``
+    for the position and REJECTS the bot's own ``reduce_only`` exit sell
+    with 403 "insufficient qty available" — so while the stop rested,
+    PARTIAL_TAKE / TAKE_PROFIT / TRAILING_STOP and the bot's own HARD_STOP
+    could not execute at all (observed on ABBV, order cfde8df7-...).
+
+    What is cancelled: ONLY protective stops for THIS symbol - open orders
+    with side=sell, type in {stop, stop_limit}, position_intent=sell_to_close.
+    A buy, another symbol's order, or a non-protective order is never
+    touched.
+
+    A failed cancel is logged and swallowed: the exit is still attempted
+    (the broker will reject it if the shares are still reserved).  This
+    path must never take the bot down.
+    """
+    # Looked up through globals() so the function degrades to "no cancel"
+    # (rather than a NameError) when the helper was never imported.
+    cancel_helper = globals().get("_cancel_protective_stops_for_symbol")
+    if cancel_helper is None:
+        print("   ⚠️ protective_stop helper unavailable - "
+              "protective stop NOT cancelled before exit")
+        return []
+
+    if client is None:
+        client = protective_stop_client()
+    if client is None:
+        return []
+
+    try:
+        results = cancel_helper(symbol, client=client, live=True)
+    except Exception as e:
+        print(f"   ⚠️ Could not cancel protective stop for {symbol}: {e} "
+              f"- attempting exit anyway")
+        return []
+
+    for rec in results or []:
+        status = rec.get("status")
+        if status == "failed":
+            print(f"   ⚠️ Protective stop cancel FAILED for {symbol} "
+                  f"(order {rec.get('order_id')}, stop {rec.get('stop_price')}): "
+                  f"{rec.get('error')} - attempting exit anyway")
+        else:
+            print(f"   🛡️ Cancelled protective stop for {symbol}: "
+                  f"order={rec.get('order_id')} stop_price={rec.get('stop_price')} "
+                  f"qty={rec.get('qty')} status={status}")
+    if not results:
+        print(f"   ℹ️ No protective stop resting for {symbol} - exit proceeds")
+    return results
+
+
 def place_order(symbol, qty, side, reduce_only=False):
     """Place order — waits for a terminal fill status.
 
@@ -2123,6 +2217,16 @@ def place_order(symbol, qty, side, reduce_only=False):
         # Close-only semantics: Alpaca rejects the order rather than letting
         # it flip the position past zero. Safety net for exit orders.
         data["reduce_only"] = True
+
+    if reduce_only and str(side).lower() == "sell":
+        # An exit SELL must clear this symbol's resting protective stop
+        # FIRST.  The stop reserves the shares, so the broker reports
+        # qty_available=0 and rejects this sell with 403 "insufficient qty
+        # available" - which is why every exit (PARTIAL_TAKE, TAKE_PROFIT,
+        # TRAILING_STOP, HARD_STOP) was blocked while cfde8df7-... rested.
+        # Only this symbol's protective stops are cancelled; a buy, another
+        # symbol's order or a non-protective order is never touched.
+        cancel_protective_stops_before_exit(symbol)
 
     TERMINAL_FILLED = {"filled"}
     TERMINAL_DEAD = {"canceled", "expired", "rejected", "pending_cancel"}
