@@ -148,13 +148,11 @@ during the day.
 
 ## LEFT
 
-1. **`test_journal_live_agreement.py::test_optimizer_decisions_are_unchanged_by_the_reconciled_view`**
-   still hard-codes `len(raw_blacklist) == 14` (a 14-symbol blacklist). It
-   passes today and was **not** in scope (it is not one of the 8), but it is
-   the same class of staleness: the blacklist is derived from the broker
-   book, so it can change when the broker book changes (ABBV's exit already
-   changed it once). Left deliberately untouched to keep this diff focused —
-   it should be made live-derived in a follow-up.
+1. ~~`test_journal_live_agreement.py::test_optimizer_decisions_are_unchanged_by_the_reconciled_view`
+   still hard-codes `len(raw_blacklist) == 14`~~ — **RESOLVED in the
+   follow-up above**: the recorded `14` and the recorded `changes == []` are
+   gone; the baseline is derived from the optimiser's live inputs and the
+   rules are pinned by a synthetic matrix.
 2. **`test_journal_matcher.py::test_live_abbv_buy_stays_open`** (the synthetic
    unit test) keeps the `ABBV` symbol in its name although its rows are
    synthetic. Harmless, out of scope, left alone.
@@ -172,6 +170,93 @@ during the day.
 5. **The two evolution tests now depend on the network** (they were offline
    before). They skip cleanly when the broker is unreachable, but a broker
    outage means those two checks do not run in that window.
+
+---
+
+## FOLLOW-UP (2026-11-23, later): the last recorded snapshot is gone too
+
+The "LEFT #1" leftover of the first pass — `test_optimizer_decisions_are_unchanged_by_the_reconciled_view`
+asserting `changes == []` and `len(blacklist) == 14` — is now fixed. Those
+were recorded snapshots of the optimiser's output on one day: `14` was
+`len(SYMBOL_BLACKLIST)` as of today and `changes == []` only holds while the
+optimiser recommends nothing. Both break the moment the optimiser's own rules
+start firing on live stats.
+
+### What replaced them
+
+A **derived baseline**: the expected decisions are re-derived in the test from
+the optimiser's LIVE inputs, using the documented rules and the thresholds
+read from the runtime (`ao.MIN_SIGNAL_WR`, `ao.MIN_SYMBOL_WR`,
+`ao.MIN_TRADES_FOR_STATS`), then compared with what the optimiser actually
+decided:
+
+1. **Signal rule** — `sig in {RSI_EXIT, PARTIAL_TAKE_50%}` and
+   `total >= MIN_TRADES_FOR_STATS` and `wr < MIN_SIGNAL_WR`.
+2. **Auto-blacklist rule** — `total >= MIN_TRADES_FOR_STATS` and
+   `wr < MIN_SYMBOL_WR` and `pnl < -100` (the symbol is added to the config
+   blacklist and a change is emitted only when it is not already blacklisted).
+3. **Whitelist rule** — for a symbol in the config whitelist:
+   `total >= MIN_TRADES_FOR_STATS` and (`wr < MIN_SYMBOL_WR` or `pnl < -200`).
+
+The expected **blacklist** is derived the same way: the config blacklist plus
+exactly the symbols the auto-blacklist rule adds. The primary guard
+(`raw decisions == reconciled decisions`) is kept as the main assertion, and
+both views are now checked against the derivation.
+
+### Why it is not tautological
+
+`_expected_decisions()` is an **independent re-implementation** of the three
+rules — it never calls `ao.apply_auto_adjustments()` — so the optimiser's
+output is compared with a derivation that could disagree with it. The
+decision text is compared as a suffix (the runtime prefixes it with a
+decorative emoji), so the comparison is on the decision, not the decoration.
+
+Two new tests back it up:
+
+* `test_optimizer_auto_adjustment_rules_fire_exactly_as_documented` — a
+  synthetic near-miss matrix (no live state): a symbol below the P&L floor is
+  blacklisted, one just above it is not, one with a good win rate is not, one
+  below the trade floor is not, the signal rule fires for the covered signal
+  only, the whitelist rule fires for the whitelisted symbol — and the
+  derivation must agree with the optimiser on all of it. Without this, a
+  derived set that is always empty would pass silently.
+* `test_optimizer_whitelist_wr_floor_matches_the_symbol_floor` — the runtime
+  writes the whitelist WR floor as a literal `0.40` while the blacklist rule
+  reads `MIN_SYMBOL_WR`; the derived baseline uses `MIN_SYMBOL_WR` for both,
+  so the two are probed against each other (a whitelisted symbol just below
+  the floor must warn, one just above it must not).
+
+### Verification
+
+* Full suite: **300 passed, 7 subtests** (was 298 — the two new tests; no
+  test was deleted or turned into a no-op).
+* Mutation checks (all caught):
+  * derived expectation perturbed → the live baseline fails;
+  * the optimiser's blacklist perturbed → the live baseline fails;
+  * the reconciled view made to yield different decisions → the primary
+    guard fails (`auto-adjustments changed: [] -> ['🚫 AUTO-BLACKLIST:
+    ZZBEHAVE ...']`);
+  * the auto-blacklist rule stopped firing → the rule matrix fails;
+  * the whitelist WR floor moved → the floor probe fails;
+  * the auto-blacklist P&L floor moved (`-100 -> -50`) → the rule matrix
+    fails. (It is NOT caught by the live baseline: today's 14-day window has
+    no symbol with 5 or more trades, so no rule fires there — the rule
+    matrix is what pins the rule.)
+* Grep of the file for recorded live state: the only numbers left are
+  `avg_price > 0` (a sanity bound) and `len(residuals) == 1` (the synthetic
+  partial-take fixture). The remaining `ABBV`/`14` mentions are prose in the
+  docstrings.
+
+### Still not live-derived (and why)
+
+* The two P&L floors (`-100`, `-200`) and the signal names are **literals in
+  `auto_optimizer.apply_auto_adjustments()`** and are not exposed as module
+  constants, so they are mirrored in the test. Changing one of them in the
+  runtime IS a rule change, and the rule matrix is designed to notice.
+* The whitelist rule's WR floor is a literal `0.40` in the runtime; the
+  derivation uses `ao.MIN_SYMBOL_WR` (the same value today) and the probe
+  test proves the two agree, so a drift is reported instead of silently
+  changing the expectation.
 
 ---
 

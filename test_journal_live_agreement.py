@@ -207,6 +207,104 @@ def test_consumers_do_not_depend_on_the_static_snapshot():
 # --------------------------------------------------------------------------
 # 2. the optimiser's DECISIONS are unchanged
 # --------------------------------------------------------------------------
+# The optimiser's documented rules (auto_optimizer.apply_auto_adjustments).
+#
+# The thresholds the runtime exposes are READ FROM IT (ao.MIN_*), so the
+# derived baseline moves with the optimiser instead of being a number
+# recorded on one day. The two P&L floors and the signal names are literals
+# in the runtime and are mirrored here on purpose: changing one of them in
+# auto_optimizer.py IS a rule change, and this guard is supposed to notice.
+SIGNAL_RULES = ("RSI_EXIT", "PARTIAL_TAKE_50%")
+BLACKLIST_PNL_FLOOR = -100.0
+WHITELIST_PNL_FLOOR = -200.0
+
+
+def _expected_decisions(sig_stats, sym_stats, cfg):
+    """The optimiser's decisions, DERIVED from its inputs.
+
+    This re-applies the three documented rules of
+    `auto_optimizer.apply_auto_adjustments()` to the optimiser's own live
+    inputs (the signal/symbol stats it computed from the live journal and
+    the config it parsed out of auto_trade.py) and returns what the
+    optimiser is therefore required to decide:
+
+        (set of decision texts, sorted blacklist)
+
+    It is deliberately NOT a call to `apply_auto_adjustments()` -- the
+    expectation has to be independent of the code under test, otherwise
+    the guard could not notice the optimiser's rules changing. The
+    thresholds come from `ao.MIN_*`; the decision text is compared as a
+    SUFFIX of the runtime's message, because the runtime prefixes it with
+    a decorative emoji.
+    """
+    changes = set()
+    blacklist = set(cfg["blacklist"])
+
+    # 1. Signal rule: RSI_EXIT / PARTIAL_TAKE_50% below MIN_SIGNAL_WR.
+    for sig, stats in (sig_stats or {}).items():
+        if sig not in SIGNAL_RULES:
+            continue
+        if stats["total"] < ao.MIN_TRADES_FOR_STATS:
+            continue
+        wr = stats["wins"] / stats["total"] if stats["total"] else 0
+        if wr < ao.MIN_SIGNAL_WR:
+            changes.add(
+                f"SIGNAL WARNING: {sig} WR dropped to {wr * 100:.0f}% "
+                f"({stats['total']} trades). Monitor closely.")
+
+    # 2. Auto-blacklist rule: WR below MIN_SYMBOL_WR AND P&L below -100.
+    for sym, stats in (sym_stats or {}).items():
+        if stats["total"] < ao.MIN_TRADES_FOR_STATS:
+            continue
+        wr = stats["wins"] / stats["total"] if stats["total"] else 0
+        pnl = stats["pnl"]
+        if wr < ao.MIN_SYMBOL_WR and pnl < BLACKLIST_PNL_FLOOR:
+            if sym not in blacklist:
+                blacklist.add(sym)
+                changes.add(
+                    f"AUTO-BLACKLIST: {sym} (WR {wr * 100:.0f}%, "
+                    f"P&L ${pnl:.0f})")
+
+    # 3. Whitelist warning: WR below MIN_SYMBOL_WR OR P&L below -200.
+    for sym in cfg["whitelist"]:
+        stats = (sym_stats or {}).get(sym)
+        if not stats or stats["total"] < ao.MIN_TRADES_FOR_STATS:
+            continue
+        wr = stats["wins"] / stats["total"] if stats["total"] else 0
+        pnl = stats["pnl"]
+        if wr < ao.MIN_SYMBOL_WR or pnl < WHITELIST_PNL_FLOOR:
+            changes.add(
+                f"WHITELIST WARNING: {sym} (WR {wr * 100:.0f}%, "
+                f"P&L ${pnl:.0f})")
+
+    return changes, sorted(blacklist)
+
+
+def _decision_mismatch(actual_changes, expected_changes):
+    """None when the optimiser decided exactly what the rules require.
+
+    The runtime's messages carry a decorative emoji prefix; the DECISION
+    is the text after it, so each derived decision must be the suffix of
+    exactly one actual change, and nothing may be left over.
+    """
+    unmatched = list(actual_changes)
+    for content in expected_changes:
+        hits = [c for c in unmatched if c.endswith(content)]
+        if not hits:
+            return (f"missing decision {content!r} "
+                    f"(optimiser said: {list(actual_changes)})")
+        unmatched.remove(hits[0])
+    if unmatched:
+        return (f"unexpected decisions {unmatched!r} "
+                f"(the rules require: {sorted(expected_changes)})")
+    return None
+
+
+def _synthetic_stats(wins, total, pnl):
+    """One synthetic symbol/signal stat bucket."""
+    return {"wins": wins, "losses": total - wins, "total": total, "pnl": pnl}
+
+
 def test_optimizer_decisions_are_unchanged_by_the_reconciled_view():
     """REGRESSION GUARD: the reconciled view must not change any decision.
 
@@ -214,6 +312,15 @@ def test_optimizer_decisions_are_unchanged_by_the_reconciled_view():
     DECISIONS must not: same auto-adjustment changes, same blacklist. This
     is the guard that keeps the wiring from silently altering trading
     behaviour.
+
+    The decisions are NOT compared against a number recorded on one day
+    ("no changes", "14 blacklisted symbols"): they are DERIVED from the
+    optimiser's live inputs -- the config parsed out of auto_trade.py and
+    the stats computed from the live journal -- by re-applying the
+    documented rules here, with the thresholds read from
+    `auto_optimizer.MIN_*`. So the guard keeps working on the day the
+    optimiser starts recommending something, and it still bites if the
+    optimiser's own rules change.
     """
     rows = _journal_rows()
     reconciled, _summary = jm.reconcile(rows)
@@ -224,22 +331,132 @@ def test_optimizer_decisions_are_unchanged_by_the_reconciled_view():
         sig = ao.analyze_signal_stats(recent)
         sym = ao.analyze_symbol_stats(recent)
         changes, blacklist = ao.apply_auto_adjustments(sig, sym, cfg)
-        return changes, sorted(blacklist), recent
+        return changes, sorted(blacklist), recent, sig, sym
 
-    raw_changes, raw_blacklist, raw_recent = decisions(rows)
-    rec_changes, rec_blacklist, rec_recent = decisions(reconciled)
+    raw_changes, raw_blacklist, raw_recent, raw_sig, raw_sym = decisions(rows)
+    rec_changes, rec_blacklist, rec_recent, rec_sig, rec_sym = decisions(reconciled)
 
-    assert raw_changes == rec_changes, (
+    # PRIMARY GUARD: the reconciled view changes nothing.
+    assert sorted(raw_changes) == sorted(rec_changes), (
         f"auto-adjustments changed: {raw_changes} -> {rec_changes}")
     assert raw_blacklist == rec_blacklist, (
         f"blacklist changed: {raw_blacklist} -> {rec_blacklist}")
-    # The measured baseline: no auto-adjustments, a 14-symbol blacklist.
-    assert raw_changes == []
-    assert rec_changes == []
-    assert len(raw_blacklist) == 14
-    assert len(rec_blacklist) == 14
     # The same set of trades is analysed either way.
     assert len(raw_recent) == len(rec_recent)
+
+    # DERIVED BASELINE: both views must decide exactly what the documented
+    # rules produce from the optimiser's live inputs.
+    for label, changes, blacklist, sig, sym in (
+            ("raw", raw_changes, raw_blacklist, raw_sig, raw_sym),
+            ("reconciled", rec_changes, rec_blacklist, rec_sig, rec_sym)):
+        expected_changes, expected_blacklist = _expected_decisions(sig, sym, cfg)
+        problem = _decision_mismatch(changes, expected_changes)
+        assert problem is None, f"{label} view: {problem}"
+        assert blacklist == expected_blacklist, (
+            f"{label} view: blacklist {blacklist} != "
+            f"derived {expected_blacklist}")
+
+
+def test_optimizer_auto_adjustment_rules_fire_exactly_as_documented():
+    """Each rule fires on its condition -- and only on its condition.
+
+    Synthetic stats, no live state involved. The derived baseline above is
+    only trustworthy if it reproduces the optimiser's rules on inputs that
+    actually trigger them: this test pins each rule's condition (and its
+    near-misses) and checks that the derivation agrees with the optimiser
+    on them. Without it, an always-empty derived set would pass silently.
+
+    The auto-blacklist rule is pinned from BOTH sides of its P&L floor:
+    a symbol just below the floor must be blacklisted and a symbol just
+    above it must not, so a moved floor is caught.
+    """
+    cfg = ao.load_current_config()
+    bad = "ZZTESTBAD"          # clearly bad: blacklisted
+    low = "ZZTESTLOW"          # just below the P&L floor: blacklisted
+    near = "ZZTESTNEAR"        # just above the P&L floor: NOT blacklisted
+    good = "ZZTESTGOOD"        # healthy: no rule may fire
+    rich_loss = "ZZTESTLOSS"   # bad P&L but a good win rate: NOT blacklisted
+    thin = "ZZTESTTHIN"        # too few trades to count
+    signal_bad = "RSI_EXIT"
+    signal_other = "HARD_STOP"  # not covered by the signal rule
+
+    sym_stats = {
+        bad: _synthetic_stats(wins=1, total=10, pnl=-500.0),
+        low: _synthetic_stats(wins=1, total=10, pnl=-125.0),
+        near: _synthetic_stats(wins=1, total=10, pnl=-75.0),
+        good: _synthetic_stats(wins=9, total=10, pnl=100.0),
+        rich_loss: _synthetic_stats(wins=9, total=10, pnl=-500.0),
+        thin: _synthetic_stats(wins=0, total=1, pnl=-500.0),
+    }
+    sig_stats = {
+        signal_bad: _synthetic_stats(wins=1, total=10, pnl=-500.0),
+        signal_other: _synthetic_stats(wins=0, total=10, pnl=-500.0),
+    }
+    # A whitelisted symbol with a terrible win rate (P&L 0, so only the
+    # whitelist rule can fire for it).
+    whitelist_symbol = cfg["whitelist"][0]
+    sym_stats[whitelist_symbol] = _synthetic_stats(wins=1, total=10, pnl=0.0)
+
+    changes, blacklist = ao.apply_auto_adjustments(sig_stats, sym_stats, cfg)
+
+    # The auto-blacklist rule fires for the bad symbols only: both parts
+    # of the condition (win rate AND P&L) and the observation floor.
+    assert bad in blacklist
+    assert low in blacklist, "a symbol below the P&L floor was not blacklisted"
+    assert good not in blacklist
+    assert near not in blacklist, "blacklisted a symbol above the P&L floor"
+    assert rich_loss not in blacklist, ("blacklisted a symbol whose win rate "
+                                        "is fine")
+    assert thin not in blacklist, "blacklisted a symbol below the trade floor"
+    assert any(c.endswith(f"AUTO-BLACKLIST: {bad} (WR 10%, P&L $-500)")
+               for c in changes), changes
+
+    # The signal rule fires for the covered signal only.
+    assert any(c.endswith(f"SIGNAL WARNING: {signal_bad} WR dropped to 10% "
+                           f"(10 trades). Monitor closely.")
+               for c in changes), changes
+    assert not any(signal_other in c for c in changes), changes
+
+    # The whitelist rule fires for the whitelisted symbol.
+    assert any(c.endswith(f"WHITELIST WARNING: {whitelist_symbol} (WR 10%, "
+                           f"P&L $0)") for c in changes), changes
+
+    # ...and the derivation agrees with the optimiser on all of it.
+    expected_changes, expected_blacklist = _expected_decisions(sig_stats,
+                                                                sym_stats, cfg)
+    assert _decision_mismatch(changes, expected_changes) is None
+    assert sorted(blacklist) == expected_blacklist
+
+
+def test_optimizer_whitelist_wr_floor_matches_the_symbol_floor():
+    """The runtime's whitelist WR floor is the symbol WR floor.
+
+    `apply_auto_adjustments()` reads MIN_SYMBOL_WR for the auto-blacklist
+    rule but writes the whitelist rule's WR floor as a literal 0.40. The
+    derived baseline uses MIN_SYMBOL_WR for both, so the two are probed
+    against each other here: a whitelisted symbol just below the floor
+    must warn and one just above it must not. If the runtime's literal
+    ever drifts away from MIN_SYMBOL_WR, this fails loudly instead of the
+    derived baseline silently disagreeing with the optimiser.
+    """
+    if not ao.load_current_config()["whitelist"]:
+        pytest.skip("no whitelist configured")
+    cfg = ao.load_current_config()
+    symbol = cfg["whitelist"][0]
+
+    def warns_at(wr):
+        total = 100
+        wins = int(round(wr * total))
+        sym_stats = {symbol: _synthetic_stats(wins=wins, total=total, pnl=0.0)}
+        changes, _blacklist = ao.apply_auto_adjustments({}, sym_stats, cfg)
+        return [c for c in changes if "WHITELIST WARNING" in c]
+
+    floor = ao.MIN_SYMBOL_WR
+    assert warns_at(floor - 0.01), (
+        f"a whitelisted symbol at WR {floor - 0.01:.2f} did not warn")
+    assert not warns_at(floor + 0.01), (
+        f"a whitelisted symbol at WR {floor + 0.01:.2f} warned")
+
 
 
 def test_optimizer_load_journal_returns_a_reconciled_view():
