@@ -177,4 +177,15 @@ only runtime artifacts as modifications, so **no half-applied delta exists**.
 
 ## COMMIT HASH
 
-- (updated at commit time)
+- **Code + tests + docs: `535cc6f` — "trading bot: refuse a disable list
+  that would zero the live BUY gate"** (files: `evolution.py`,
+  `test_feature_gate_guard.py`, `FEATURE_GATE_REPORT.md`,
+  `FEATURE_GATE_HANDOFF.md`).
+- This docs-only commit (recording the hash) follows it.
+- **NOT PUSHED.** The branch is 16 commits ahead of `origin/main`; pushing
+  is the user's call.
+- Runtime JSON artifacts (evolution.json, disabled_features.json,
+  symbol_position.json, time_blocklist.json, auto_blacklist.json,
+  position_state.json, v7_journal.json, earnings_sentiment.json) are
+  modified in the working tree and were NOT committed.
+- `evolution_feature_gate_draft.py` is left UNTRACKED on purpose.
