@@ -54,6 +54,7 @@ Safety:
 
 import json
 import os
+import sys
 from datetime import datetime, timedelta, timezone
 from collections import defaultdict
 from pathlib import Path
@@ -284,7 +285,7 @@ def _is_degraded(truth):
 # ============================================================
 # 1. PER-SYMBOL CONFIDENCE THRESHOLDS
 # ============================================================
-def tune_symbol_confidence(truth=None):
+def tune_symbol_confidence(truth=None, write=True):
     """Find optimal confidence threshold per symbol.
 
     For each symbol with >= MIN_TRADES_FOR_TUNING closed trades,
@@ -353,14 +354,15 @@ def tune_symbol_confidence(truth=None):
             "updated": datetime.now().isoformat()
         }
 
-    _save_tuning(SYMBOL_CONFIDENCE_FILE, result, truth)
+    if write:
+        _save_tuning(SYMBOL_CONFIDENCE_FILE, result, truth)
     return result
 
 
 # ============================================================
 # 2. ADAPTIVE POSITION SIZING
 # ============================================================
-def tune_position_sizing(truth=None):
+def tune_position_sizing(truth=None, write=True):
     """Scale down position size for symbols with worse recent performance.
 
     For each symbol with >= 5 recent trades:
@@ -417,14 +419,15 @@ def tune_position_sizing(truth=None):
             "updated": datetime.now().isoformat()
         }
 
-    _save_tuning(SYMBOL_POSITION_FILE, result, truth)
+    if write:
+        _save_tuning(SYMBOL_POSITION_FILE, result, truth)
     return result
 
 
 # ============================================================
 # 3. TIME-OF-DAY PERFORMANCE TRACKING
 # ============================================================
-def tune_time_blocks(truth=None):
+def tune_time_blocks(truth=None, write=True):
     """Identify hours of day that historically lose money.
 
     Groups trades by their US Eastern exit hour and checks win rate per
@@ -478,7 +481,8 @@ def tune_time_blocks(truth=None):
         "timezone": "America/New_York",
         "updated": datetime.now().isoformat()
     }
-    _save_tuning(TIME_BLOCKLIST_FILE, output, truth)
+    if write:
+        _save_tuning(TIME_BLOCKLIST_FILE, output, truth)
     return output
 
 
@@ -568,7 +572,7 @@ def analyze_holding_period(truth=None):
 # ============================================================
 # 5. AUTO-DISABLE UNDERPERFORMING FEATURES
 # ============================================================
-def detect_disabled_features(truth=None):
+def detect_disabled_features(truth=None, candidates=None, guard=None):
     """Detect which features correlate with losses and disable them.
 
     Conservative: needs >= MIN_TRADES_FOR_TUNING per feature.
@@ -580,12 +584,53 @@ def detect_disabled_features(truth=None):
     reasons through `disabled_features()`), so it is deliberately hard to
     trip: a feature is only disabled on 10 broker-truth observations.
 
+    The candidate list is checked by the FEATURE-GATE INTERLOCK
+    (`feature_gate_guard`) BEFORE it is written: a disable list that
+    leaves the live-tradable universe with ZERO viable BUY entries is a
+    silent trading halt, not a tuning decision, so it is refused and the
+    previous list stays on disk.
+
     Returns: dict of disabled feature names
     """
     truth = truth or load_truth()
     if _is_degraded(truth):
         return {"disabled": [], "feature_stats": {}, "degraded": True}
 
+    if candidates is None:
+        candidates = _candidate_disabled_features(truth)
+
+    disabled = candidates["disabled"]
+    feature_stats = candidates["feature_stats"]
+
+    if guard is None:
+        guard = feature_gate_guard(disabled, truth=truth)
+
+    output = {
+        "disabled": disabled,
+        "feature_stats": feature_stats,
+        "updated": datetime.now().isoformat(),
+        "interlock": guard,
+    }
+
+    if not guard.get("applied", True):
+        # REFUSED: the previous list stays on disk. The file is still
+        # written so the refusal is visible in the artifact itself, but
+        # its "disabled" list is the PREVIOUS one -- the live gate keeps
+        # exactly what it had.
+        output = _refused_features_artifact(guard, disabled)
+        _log_interlock_refusal(guard, disabled)
+
+    _save_tuning(DISABLED_FEATURES_FILE, output, truth)
+    return output
+
+
+def _candidate_disabled_features(truth):
+    """The candidate disable list + the per-feature stats that produced it.
+
+    Pure computation: it writes nothing. Split out of
+    `detect_disabled_features` so the interlock can evaluate the
+    candidate BEFORE anything is written.
+    """
     by_feature = defaultdict(lambda: {"wins": 0, "losses": 0})
 
     for t in truth["trades"]:
@@ -623,13 +668,404 @@ def detect_disabled_features(truth=None):
         if wr < 0.35 and total >= 10:
             disabled.append(feat)
 
-    output = {
-        "disabled": disabled,
-        "feature_stats": feature_stats,
-        "updated": datetime.now().isoformat()
+    return {"disabled": disabled, "feature_stats": feature_stats}
+
+
+# ============================================================
+# 5b. THE FEATURE-GATE INTERLOCK
+# ============================================================
+# A disable list that leaves the tradable universe with no viable BUY is
+# a SILENT TRADING HALT, not a tuning decision.
+#
+# `auto_trade.py:2616-2623` skips a BUY when ANY of its reasons is in
+# `disabled_features()`, and reasons co-occur, so one weak reason vetoes
+# an entry whose other reasons are fine. The disable list is therefore a
+# veto list, and a veto list can be scored BEFORE it is applied.
+#
+# The interlock computes the surviving-entry fraction for the LIVE
+# tradable universe (ALL_SYMBOLS - SYMBOL_BLACKLIST - get_auto_blacklist()
+# - the SYMBOL_WHITELIST filter, exactly the chain auto_trade.py applies)
+# and refuses to apply a candidate list that would leave ZERO viable
+# entries. The refusal keeps the PREVIOUS list on disk, records the
+# refusal loudly in evolution.json and in the written artifact, and never
+# touches the other three tuning artifacts.
+#
+# The threshold is EXACTLY ZERO, on purpose: the interlock is a
+# last-resort guard against a total halt, not a tuning policy. A
+# fraction far below the pre-change baseline is still RECORDED in the
+# artifact, so a near-halt is visible rather than silent.
+#
+# Degrade safely: if the tradable universe cannot be computed, the
+# candidate list is applied exactly as before (no behaviour change on an
+# error path). The interlock must never crash the daily pass.
+#
+# 2026-11-23 (FEATURE_GATE_REPORT.md). Measured on the live broker
+# book: the current list leaves 1 of 8 scorable live-tradable entries
+# viable (12.5%), and 2 of the 3 live-tradable symbols (ABBV, SLV) with
+# NO viable entry at all -- a near-halt that the interlock RECORDS but
+# does not refuse, because the threshold is exactly zero.
+INTERLOCK_MIN_SURVIVING_FRACTION = 0.0
+
+# A candidate list that leaves less than this fraction of the
+# live-tradable entries viable is RECORDED as a near halt.
+# INFORMATIONAL ONLY -- it never refuses. The refusal threshold is
+# exactly zero (INTERLOCK_MIN_SURVIVING_FRACTION above).
+NEAR_HALT_FRACTION = 0.80
+
+# The broker-truth entries the live gate would have vetoed: one row per
+# broker exit ORDER, deduplicated to one row per ENTRY.
+def _broker_truth_entries(truth=None):
+    """The BROKER-TRUTH entries the live BUY gate could have vetoed.
+
+    `learning.load_trades()` returns one row per broker exit ORDER, and
+    one entry can be closed by several orders (an SLV entry closed by 6
+    orders exists in the live book). The gate's population is ENTRIES, so
+    the rows are deduplicated on `(symbol, entry_timestamp)`.
+
+    Only the BROKER's own rows count (`source == "broker_ledger"`), and
+    only rows that carry a `reasons` attribution: the gate vetoes an
+    entry by its reasons, so an entry without them cannot be scored.
+    Unscorable entries are EXCLUDED, never assumed to survive -- assuming
+    they survive would silently inflate the surviving fraction and hide a
+    near-halt.
+
+    Never raises: a missing broker artifact must never take the daily
+    pass down.
+    """
+    rows = None
+    if isinstance(truth, dict):
+        rows = truth.get("trades")
+    if rows is None:
+        try:
+            rows = learning.load_trades() or []
+        except Exception:
+            rows = []
+
+    entries = {}
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        if row.get("source") != TRUTH_BROKER:
+            continue
+        if not row.get("closed"):
+            continue
+        reasons = row.get("reasons") or []
+        if not isinstance(reasons, (list, tuple)) or not reasons:
+            continue
+        key = (row.get("symbol"), row.get("entry_timestamp")
+               or row.get("timestamp"))
+        entry = entries.setdefault(key, {"symbol": row.get("symbol"),
+                                         "reasons": []})
+        for reason in reasons:
+            if isinstance(reason, str) and reason not in entry["reasons"]:
+                entry["reasons"].append(reason)
+    return list(entries.values())
+
+
+def _entry_survives(entry, disabled):
+    """True when the live gate would NOT skip this entry.
+
+    Mirrors `auto_trade.py:2616-2623`: the BUY is skipped when ANY of
+    its reasons is disabled, so an entry survives only when NONE of its
+    reasons is disabled.
+    """
+    reasons = entry.get("reasons") or []
+    return not any(reason in disabled for reason in reasons)
+
+
+def _auto_trade_module():
+    """The live `auto_trade` module, or None.
+
+    `auto_trade.py` runs as `__main__` in the bot (`python -u auto_trade.py`),
+    so `sys.modules["auto_trade"]` does NOT exist there -- importing it
+    again would execute a SECOND copy of the module. Prefer the running
+    instance; fall back to a plain import when evolution.py runs on its
+    own (`run_evolution.sh`).
+
+    Never raises: `auto_trade.py` calls `sys.exit(1)` when its API keys
+    are missing, and that must not take the daily pass down.
+    """
+    mod = sys.modules.get("auto_trade")
+    if mod is not None:
+        return mod
+    main = sys.modules.get("__main__")
+    if main is not None and str(getattr(main, "__file__", "") or "").endswith("auto_trade.py"):
+        return main
+    try:
+        import auto_trade as mod
+        return mod
+    except (Exception, SystemExit):
+        return None
+
+
+def live_tradable_universe():
+    """The symbols the live BUY path can actually trade.
+
+    The same chain auto_trade.py applies, in the same order:
+      ALL_SYMBOLS  (already minus the static SYMBOL_BLACKLIST)
+      - get_auto_blacklist()   (the broker's dynamic blacklist)
+      - the SYMBOL_WHITELIST filter (`auto_trade.py:2671` on the signal
+        BUY path, `auto_trade.py:783` on the mean-reversion path)
+
+    Returns None when the universe cannot be computed -- the caller
+    then applies the candidate list unchanged (no behaviour change on an
+    error path). Never raises.
+    """
+    auto_trade = _auto_trade_module()
+    if auto_trade is None:
+        return None
+    try:
+        symbols = list(auto_trade.ALL_SYMBOLS)
+        blacklist = set(auto_trade.SYMBOL_BLACKLIST or [])
+        whitelist = list(auto_trade.SYMBOL_WHITELIST or [])
+        dynamic = auto_trade.get_auto_blacklist()
+    except (Exception, SystemExit):
+        return None
+    universe = []
+    for symbol in symbols:
+        if symbol in blacklist:
+            continue
+        try:
+            if symbol in dynamic:
+                continue
+        except TypeError:
+            return None
+        if whitelist and symbol not in whitelist:
+            continue
+        universe.append(symbol)
+    return universe
+
+
+def surviving_entry_fraction(disabled, universe=None, entries=None):
+    """The fraction of live-tradable BUY entries that survive.
+
+    `disabled` is the candidate disable list. An entry survives when NONE
+    of its reasons is in it -- the exact veto rule of
+    `auto_trade.py:2616-2623`.
+
+    Returns:
+      {
+        "surviving": int, "total": int, "fraction": float|None,
+        "universe": [...], "universe_size": int,
+        "zero_survivors": bool,
+        "per_symbol": {symbol: {"surviving": n, "total": m}},
+      }
+
+    `fraction` is None when the population is empty (nothing to score),
+    which the interlock treats as "cannot compute" -> apply as today.
+    """
+    if universe is None:
+        universe = live_tradable_universe()
+    if entries is None:
+        entries = _broker_truth_entries()
+
+    result = {
+        "surviving": 0,
+        "total": 0,
+        "fraction": None,
+        "universe": sorted(universe or []),
+        "universe_size": len(universe or []),
+        "zero_survivors": False,
+        "per_symbol": {},
     }
-    _save_tuning(DISABLED_FEATURES_FILE, output, truth)
+    if not universe or not entries:
+        return result
+
+    disabled_set = set(disabled or [])
+    universe_set = set(universe)
+    per_symbol = {}
+    surviving = 0
+    total = 0
+    for entry in entries:
+        symbol = entry.get("symbol")
+        if symbol not in universe_set:
+            continue
+        total += 1
+        bucket = per_symbol.setdefault(symbol, {"surviving": 0, "total": 0})
+        bucket["total"] += 1
+        if _entry_survives(entry, disabled_set):
+            surviving += 1
+            bucket["surviving"] += 1
+
+    result["surviving"] = surviving
+    result["total"] = total
+    result["fraction"] = (surviving / total) if total else None
+    result["zero_survivors"] = bool(total) and surviving == 0
+    result["per_symbol"] = per_symbol
+    return result
+
+
+def feature_gate_guard(disabled, truth=None):
+    """Decide whether a candidate disable list may be applied.
+
+    The rule, in one line: if the candidate list would leave the live
+    tradable universe with EXACTLY ZERO viable BUY entries, refuse it
+    and keep the previous list on disk. Anything that leaves a non-zero
+    fraction is applied.
+
+    Returns a dict that is also written into `disabled_features.json`:
+      {
+        "applied": bool,
+        "reason": str,
+        "surviving_fraction": float|None,
+        "surviving": int, "total": int,
+        "universe": [...],
+        "near_halt": bool,
+      }
+    """
+    universe = live_tradable_universe()
+    if universe is None:
+        # Cannot compute the universe -> no behaviour change on the error
+        # path: the candidate list is applied exactly as before.
+        return {
+            "applied": True,
+            "reason": "tradable universe not computable -- list applied unchanged "
+                      "(no behaviour change on an error path)",
+            "surviving_fraction": None,
+            "surviving": None,
+            "total": None,
+            "universe": [],
+            "universe_size": 0,
+            "near_halt": False,
+            "zero_survivors": False,
+        }
+
+    try:
+        score = surviving_entry_fraction(disabled, universe=universe,
+                                         entries=_broker_truth_entries(truth))
+    except Exception:
+        # Never crash the daily pass on the guard itself.
+        return {
+            "applied": True,
+            "reason": "surviving-entry score failed -- list applied unchanged "
+                      "(no behaviour change on an error path)",
+            "surviving_fraction": None,
+            "surviving": None,
+            "total": None,
+            "universe": sorted(universe),
+            "universe_size": len(universe),
+            "near_halt": False,
+            "zero_survivors": False,
+        }
+
+    fraction = score["fraction"]
+    near_halt = bool(fraction is not None and fraction < NEAR_HALT_FRACTION)
+    zero = bool(score["zero_survivors"])
+    below_threshold = bool(
+        fraction is not None
+        and fraction < INTERLOCK_MIN_SURVIVING_FRACTION)
+
+    verdict = {
+        "applied": not (zero or below_threshold),
+        "reason": "",
+        "surviving_fraction": fraction,
+        "surviving": score["surviving"],
+        "total": score["total"],
+        "universe": score["universe"],
+        "universe_size": score["universe_size"],
+        "near_halt": near_halt,
+        "zero_survivors": zero,
+        "per_symbol": score["per_symbol"],
+    }
+
+    if zero or below_threshold:
+        verdict["reason"] = (
+            f"REFUSED: the candidate list would leave {score['total']} of "
+            f"{score['total']} live-tradable BUY entries with no viable "
+            f"entry (surviving fraction 0.0) in {score['universe']} -- a "
+            f"silent trading halt, not a tuning decision. The previous list "
+            f"stays on disk."
+        )
+    elif fraction is None:
+        verdict["reason"] = ("no scorable live-tradable entries -- "
+                             "list applied unchanged")
+    elif near_halt:
+        verdict["reason"] = (
+            f"applied, but only {score['surviving']}/{score['total']} "
+            f"({fraction * 100:.1f}%) live-tradable BUY entries survive -- "
+            f"far below the {NEAR_HALT_FRACTION * 100:.0f}% near-halt "
+            f"mark. The interlock threshold is exactly zero, so this list "
+            f"was applied."
+        )
+    else:
+        verdict["reason"] = (
+            f"applied: {score['surviving']}/{score['total']} "
+            f"({fraction * 100:.1f}%) live-tradable BUY entries survive"
+        )
+    return verdict
+
+
+def _previous_features_artifact():
+    """The whole `disabled_features.json` currently on disk, or {}."""
+    try:
+        with open(DISABLED_FEATURES_FILE) as f:
+            data = json.load(f)
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _previous_disabled_list():
+    """The disable list currently on disk (the one to keep on refusal)."""
+    data = _previous_features_artifact()
+    values = data.get("disabled", data.get("disabled_features", []))
+    if not isinstance(values, list):
+        return []
+    return [str(v) for v in values if v]
+
+
+def _refused_features_artifact(guard, candidate):
+    """The artifact to write when the interlock refuses.
+
+    The previous file is kept AS IT IS -- same "disabled" list, same
+    feature stats -- so the live BUY gate keeps exactly what it had. The
+    only addition is the "interlock" record, which says the refusal
+    happened, why, and what the surviving fraction was.
+    """
+    previous = _previous_features_artifact()
+    output = dict(previous)
+    output["disabled"] = _previous_disabled_list()
+    record = dict(guard or {})
+    record["applied"] = False
+    record["candidate_disabled"] = list(candidate or [])
+    record["kept_disabled"] = list(output.get("disabled") or [])
+    record["refused_at"] = datetime.now().isoformat()
+    output["interlock"] = record
+    output["updated"] = record["refused_at"]
     return output
+
+
+def _log_interlock_refusal(guard, candidate):
+    """Record the refusal LOUDLY in evolution.json.
+
+    `evolution.json` is the log file the operator reads after a daily
+    pass; a refusal that is only visible in a return value is a silent
+    refusal.
+    """
+    entry = {
+        "timestamp": datetime.now().isoformat(),
+        "type": "feature_gate_interlock_refusal",
+        "reason": (guard or {}).get("reason"),
+        "candidate_disabled": list(candidate or []),
+        "kept_disabled": _previous_disabled_list(),
+        "surviving_fraction": (guard or {}).get("surviving_fraction"),
+        "surviving": (guard or {}).get("surviving"),
+        "total": (guard or {}).get("total"),
+        "universe": (guard or {}).get("universe"),
+    }
+    try:
+        log = _load_evolution_log()
+        log.setdefault("tunings", []).append(entry)
+        _save_json(EVOLUTION_LOG, log)
+    except Exception as exc:
+        print(f"[evolution] could not log the interlock refusal: {exc}")
+    print("=" * 60)
+    print("🚨 FEATURE GATE INTERLOCK REFUSED THE NEW DISABLE LIST")
+    print(f"   reason: {entry['reason']}")
+    print(f"   candidate: {entry['candidate_disabled']}")
+    print(f"   kept    : {entry['kept_disabled']}")
+    print("=" * 60)
+    return entry
 
 
 # ============================================================
@@ -737,16 +1173,69 @@ def run_evolution(verbose=True):
             print("⚠️  Broker truth unavailable -> REPORT ONLY, "
                   "no tuning change (the live gate is left untouched)")
 
-    results = {
-        "timestamp": started.isoformat(),
-        "source": truth.get("source"),
-        "degraded": degraded,
-        "symbol_confidence": tune_symbol_confidence(truth=truth),
-        "position_sizing": tune_position_sizing(truth=truth),
-        "time_blocks": tune_time_blocks(truth=truth),
-        "holding_period": analyze_holding_period(truth=truth),
-        "disabled_features": detect_disabled_features(truth=truth)
-    }
+    # THE FEATURE-GATE INTERLOCK runs BEFORE any tuning artifact is
+    # written. A candidate disable list that would leave the live
+    # tradable universe with ZERO viable BUY entries is refused, and a
+    # refusal leaves the OTHER THREE artifacts untouched as well: the
+    # whole tuning pass is not applied.
+    candidates = None
+    guard = None
+    if not degraded:
+        try:
+            candidates = _candidate_disabled_features(truth)
+            guard = feature_gate_guard(candidates["disabled"], truth=truth)
+        except Exception as exc:  # the guard must never crash the pass
+            guard = {
+                "applied": True,
+                "reason": f"interlock evaluation failed ({exc!r}) -- "
+                          "list applied unchanged",
+                "surviving_fraction": None,
+                "surviving": None,
+                "total": None,
+                "universe": [],
+                "universe_size": 0,
+                "near_halt": False,
+                "zero_survivors": False,
+            }
+    refused = bool(guard and not guard.get("applied", True))
+
+    if refused:
+        # The other three tuning artifacts are NOT touched on a refusal.
+        # They are still COMPUTED (so the run report shows what the pass
+        # would have done) but written with write=False, so the live
+        # confidence / sizing / time-block tables keep exactly what they
+        # had -- only disabled_features.json changes, and it keeps the
+        # PREVIOUS disable list.
+        results = {
+            "timestamp": started.isoformat(),
+            "source": truth.get("source"),
+            "degraded": degraded,
+            "interlock_refused": True,
+            "symbol_confidence": tune_symbol_confidence(truth=truth, write=False),
+            "position_sizing": tune_position_sizing(truth=truth, write=False),
+            "time_blocks": tune_time_blocks(truth=truth, write=False),
+            "holding_period": analyze_holding_period(truth=truth),
+            "disabled_features": detect_disabled_features(
+                truth=truth, candidates=candidates, guard=guard),
+        }
+        if verbose:
+            print("\n🚨 Feature-gate interlock REFUSED the new disable list:")
+            print(f"   {guard.get('reason')}")
+            print("   No tuning artifact was changed except the refusal "
+                  "record in disabled_features.json.")
+    else:
+        results = {
+            "timestamp": started.isoformat(),
+            "source": truth.get("source"),
+            "degraded": degraded,
+            "interlock_refused": False,
+            "symbol_confidence": tune_symbol_confidence(truth=truth),
+            "position_sizing": tune_position_sizing(truth=truth),
+            "time_blocks": tune_time_blocks(truth=truth),
+            "holding_period": analyze_holding_period(truth=truth),
+            "disabled_features": detect_disabled_features(
+                truth=truth, candidates=candidates, guard=guard),
+        }
 
     if verbose:
         sc = results["symbol_confidence"]
@@ -785,6 +1274,13 @@ def run_evolution(verbose=True):
             print(f"   ⚠️ Suggested for disable: {df['disabled']}")
         else:
             print(f"   No underperforming features detected")
+        guard_info = df.get("interlock") or {}
+        if guard_info:
+            frac = guard_info.get("surviving_fraction")
+            print(f"   🛡️ Interlock: applied={guard_info.get('applied')} "
+                  f"surviving_fraction="
+                  f"{('%.1f%%' % (frac * 100)) if frac is not None else 'n/a'}")
+            print(f"      {guard_info.get('reason')}")
 
     # Generate weekly report
     weekly = generate_weekly_review(truth=truth)
@@ -793,12 +1289,18 @@ def run_evolution(verbose=True):
         print(weekly)
         print("=" * 60)
 
-    # Log this run
-    log["runs"].append({
+    # Log this run.
+    # Re-read the log first: a refusal writes its `tunings` entry to
+    # evolution.json DURING the pass, and the in-memory `log` loaded at
+    # the top of the function predates it -- saving this stale copy would
+    # silently erase the refusal record.
+    log = _load_evolution_log()
+    log.setdefault("runs", []).append({
         "timestamp": started.isoformat(),
         "duration_seconds": (datetime.now() - started).total_seconds(),
         "source": truth.get("source"),
         "degraded": degraded,
+        "interlock_refused": refused,
         "results_summary": {
             "symbols_tuned": len(results["symbol_confidence"]),
             "symbols_sized": len(results["position_sizing"]),
@@ -806,6 +1308,11 @@ def run_evolution(verbose=True):
             "features_flagged": len(results["disabled_features"].get("disabled", [])),
             "evidence_trades": len(truth.get("trades") or []),
             "broker_symbols": len(truth.get("stats") or {}),
+            "interlock_applied": (guard or {}).get("applied"),
+            "interlock_surviving_fraction": (guard or {}).get("surviving_fraction"),
+            "interlock_surviving": (guard or {}).get("surviving"),
+            "interlock_total": (guard or {}).get("total"),
+            "interlock_universe": (guard or {}).get("universe"),
         }
     })
     # Keep only last 90 days of runs
