@@ -91,12 +91,43 @@ offline tests only, no push.
 - ABBV long 2 @ 288.14, qty_available 0 (reserved by that stop), last 285.
 - trades.err.log md5 d0824e9eeb499326f02f019141a719da (no new stderr).
 
+### Restart proof (done 12:38:52Z, before the 13:50Z deadline and before the
+14:30Z US open)
+
+Restarted exactly the way the bot is restarted today:
+`launchctl kickstart -k gui/$(id -u)/ai.nova.trading-bot` (LaunchAgent
+`ai.nova.trading-bot` -> `run_bot.sh` -> `python -u auto_trade.py`).
+
+- old PID 48536 (started 12:28:37Z) -> **new PID 49479, started 12:38:52Z**
+- the new start time is LATER than the mtime of the changed `auto_trade.py`
+  (2026-11-23T12:35:58Z) -> the new code is what is running
+- `trades.err.log` md5 still **d0824e9eeb499326f02f019141a719da** (no new
+  stderr)
+- the new cycle logs no errors: only
+  "🚀 Starting V9 Trading Loop / Checking every 30 minutes during market
+  hours / 🔎 Pending-exit reconcile enabled / ⏰ 07:38 ET - Market CLOSED /
+  Sleeping until next market open check" - an error/traceback/⚠️ scan of the
+  new output returns nothing
+- read-only re-check right after the restart: **cfde8df7 is still the ONLY
+  open order** (open order count = 1, status=new) and ABBV is still long 2
+  @ 288.14 with qty_available 0
+
 ## LEFT
 
-- (pending) commit of the code + tests.
-- (pending) restart proof (restart only before 13:50 UTC; the US market
-  opens 14:30 UTC, so no restart after that).
+- Nothing for the two gaps: both are closed, tested and live.
+- Not done (out of scope, deliberately): the bot still does not place a
+  protective stop on its OWN for a position that never had one - the re-arm
+  only restores a stop that was in force before the exit, because the stop
+  price must never be recomputed from a threshold (that would be a trading
+  policy change).
+- A "working" exit order (left live at the exchange) is deliberately NOT
+  re-armed: a resting stop would reserve the shares the pending exit still
+  has to sell.  Documented in `place_order()`.
 
 ## COMMIT HASH
 
-- (pending)
+- **edc9f5a** - `fix: re-arm the protective stop when an exit fails or only
+  partially fills` (auto_trade.py, protective_stop.py,
+  test_protective_stop_rearm.py, PROTECTIVE_STOP_REARM_HANDOFF.md)
+- (this handoff update is a follow-up `docs:` commit)
+- NOT pushed. 22 commits ahead of origin/main before this work; +2 now.
