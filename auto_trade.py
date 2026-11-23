@@ -72,10 +72,12 @@ try:
     from protective_stop import (
         AlpacaClient as _ProtectiveStopClient,
         cancel_protective_stops_for_symbol as _cancel_protective_stops_for_symbol,
+        rearm_protective_stop as _rearm_protective_stop,
     )
 except Exception:  # pragma: no cover
     _ProtectiveStopClient = None
     _cancel_protective_stops_for_symbol = None
+    _rearm_protective_stop = None
 
 # Telegram announcements for trade events.
 # Defect fix (2026-11-12): the only Telegram call in this file was
@@ -2041,6 +2043,12 @@ def check_exit(symbol, position, analysis=None):
 #   outcome: "filled" | "working" | "dead" | "error"
 LAST_ORDER_INFO = {}
 
+# The protective stop that was taken off the book for a symbol, so that a
+# failed or partial exit can put the protection back at the SAME stop price
+# (symbol -> {symbol, order_id, stop_price, qty}).  Written by
+# cancel_protective_stops_before_exit(); read by the re-arm path.
+_CANCELLED_PROTECTIVE_STOPS = {}
+
 
 def place_order_chunked(symbol, qty, side, price, reduce_only=False, max_attempts=8,
                         exit_reason=None, exit_detail="", entry_price=0.0,
@@ -2085,7 +2093,13 @@ def place_order_chunked(symbol, qty, side, price, reduce_only=False, max_attempt
         if chunk < remaining:
             print(f"   ℹ️ Splitting close: {remaining} → {chunk} sh (buying-power limited)")
 
-        if place_order(symbol, chunk, side, reduce_only=reduce_only):
+        # Only the LAST chunk re-arms the protective stop after a successful
+        # exit: an intermediate chunk must not, because a resting stop
+        # reserves the shares the next chunk still has to sell.
+        is_last_chunk = chunk >= remaining
+
+        if place_order(symbol, chunk, side, reduce_only=reduce_only,
+                       rearm_on_fill=is_last_chunk):
             covered += chunk
             remaining -= chunk
             time.sleep(0.5)
@@ -2151,6 +2165,11 @@ def cancel_protective_stops_before_exit(symbol, client=None):
     A failed cancel is logged and swallowed: the exit is still attempted
     (the broker will reject it if the shares are still reserved).  This
     path must never take the bot down.
+
+    What was cancelled is SURFACED (and remembered in
+    ``_CANCELLED_PROTECTIVE_STOPS``): the re-arm that follows a failed or
+    partial exit needs the SAME stop price that was in force - it must not
+    recompute a price from a threshold (that would change trading policy).
     """
     # Looked up through globals() so the function degrades to "no cancel"
     # (rather than a NameError) when the helper was never imported.
@@ -2182,12 +2201,142 @@ def cancel_protective_stops_before_exit(symbol, client=None):
             print(f"   🛡️ Cancelled protective stop for {symbol}: "
                   f"order={rec.get('order_id')} stop_price={rec.get('stop_price')} "
                   f"qty={rec.get('qty')} status={status}")
+        # Remember the stop price that was in force so a failed / partial
+        # exit can put the protection back at the SAME price.
+        _remember_cancelled_stop(symbol, rec)
     if not results:
         print(f"   ℹ️ No protective stop resting for {symbol} - exit proceeds")
     return results
 
 
-def place_order(symbol, qty, side, reduce_only=False):
+def _remember_cancelled_stop(symbol, record):
+    """Remember the protective stop that was taken off the book.
+
+    ``record`` is one entry of the list returned by
+    ``cancel_protective_stops_before_exit`` (``symbol``, ``order_id``,
+    ``stop_price``, ``qty``).  The stop price is the value the re-arm has to
+    reuse - it is never recomputed.
+    """
+    try:
+        stop_price = float(record.get("stop_price"))
+    except (TypeError, ValueError):
+        return None
+    if stop_price <= 0:
+        return None
+    entry = {
+        "symbol": str(symbol or "").strip().upper(),
+        "order_id": record.get("order_id"),
+        "stop_price": stop_price,
+        "qty": record.get("qty"),
+    }
+    _CANCELLED_PROTECTIVE_STOPS[entry["symbol"]] = entry
+    return entry
+
+
+def cancelled_protective_stop(symbol):
+    """Return the protective stop that was last cancelled for ``symbol``."""
+    return _CANCELLED_PROTECTIVE_STOPS.get(str(symbol or "").strip().upper())
+
+
+def current_position_qty(symbol, client=None):
+    """Return the broker's CURRENT position qty for ``symbol``.
+
+    0 when the symbol is flat, ``None`` when the broker cannot be reached
+    (unknown - the caller must then not place a stop).
+    """
+    if client is None:
+        client = protective_stop_client()
+    if client is None:
+        return None
+    try:
+        position = client.get_position(str(symbol or "").strip().upper())
+    except Exception:
+        return None
+    if not position:
+        return 0
+    try:
+        return int(float(position.get("qty", 0) or 0))
+    except (TypeError, ValueError):
+        return None
+
+
+def rearm_protective_stop_after_exit(symbol, reason, cancelled=None,
+                                      client=None, require_residual=True):
+    """Put the broker-side protective stop back after an exit disturbed it.
+
+    The bot cancels its own protective stop before every exit sell (the
+    resting stop reserves the shares).  Two holes follow from that:
+
+    * **GAP 1** - the exit POST fails -> the position is left with NO
+      broker-side protection at all.  ``require_residual=False`` re-arms for
+      the position's current qty (nothing is re-armed when the position is
+      flat).
+    * **GAP 2** - the exit only PARTIALLY filled -> the residual qty is left
+      with NO protection.  ``require_residual=True`` re-arms for the
+      residual qty only.
+
+    The stop price is the one that was in force before the exit (taken from
+    the cancelled stop) - it is never recomputed from a threshold.
+
+    This path must never raise: every failure is logged and swallowed.
+    """
+    symbol = str(symbol or "").strip().upper()
+
+    record = None
+    for rec in (cancelled or []):
+        if rec and rec.get("stop_price") not in (None, ""):
+            record = rec
+            break
+    if record is None:
+        record = cancelled_protective_stop(symbol)
+    if not record or not record.get("stop_price"):
+        print(f"   ℹ️ No protective stop was in force for {symbol} - "
+              f"nothing to re-arm ({reason})")
+        return {"status": "skipped", "reason": "no stop in force"}
+
+    helper = globals().get("_rearm_protective_stop")
+    if helper is None:
+        print(f"   ⚠️ protective_stop helper unavailable - {symbol} "
+              f"left without a protective stop ({reason})")
+        return {"status": "failed", "error": "helper unavailable"}
+
+    if client is None:
+        client = protective_stop_client()
+    if client is None:
+        print(f"   ⚠️ No broker client - {symbol} left without a "
+              f"protective stop ({reason})")
+        return {"status": "failed", "error": "no client"}
+
+    stop_qty = None
+    if require_residual:
+        residual = current_position_qty(symbol, client)
+        if not residual:
+            print(f"   ℹ️ No residual position for {symbol} - "
+                  f"nothing to re-arm ({reason})")
+            return {"status": "skipped", "reason": "no residual position"}
+        stop_qty = residual
+
+    try:
+        result = helper(symbol, float(record["stop_price"]), client=client,
+                        live=True, qty=stop_qty)
+    except Exception as e:
+        print(f"   ⚠️ Re-arm FAILED for {symbol} at stop "
+              f"{record.get('stop_price')}: {e} ({reason})")
+        return {"status": "failed", "error": str(e)}
+
+    status = (result or {}).get("status")
+    if status == "placed":
+        print(f"   🛡️ Re-armed protective stop for {symbol}: "
+              f"qty={result.get('qty')} stop_price={result.get('stop_price')} "
+              f"order={result.get('order_id')} ({reason})")
+    elif status == "skipped":
+        print(f"   ℹ️ No re-arm for {symbol}: {result.get('reason')} ({reason})")
+    else:
+        print(f"   ⚠️ Re-arm FAILED for {symbol}: {result.get('error')} ({reason})")
+    return result
+
+
+def place_order(symbol, qty, side, reduce_only=False, rearm_on_fill=True):
     """Place order — waits for a terminal fill status.
 
     Fix (2026-11-02): Alpaca returns 200 for BOTH "filled" and "accepted"
@@ -2199,6 +2348,19 @@ def place_order(symbol, qty, side, reduce_only=False):
 
     Now we poll GET /v2/orders/{id} until the order reaches a terminal
     status before deciding. Partial fills count as fills.
+
+    Protective-stop re-arm (2026-11-23): an exit sell first takes this
+    symbol's resting protective stop off the book (it reserves the shares).
+    That opens two holes, both closed here:
+
+    * **the exit POST fails** -> the position would be left with NO
+      broker-side protection -> the stop is re-armed at the SAME stop price;
+    * **the exit only partially fills** -> the residual qty would be left
+      with NO protection -> the stop is re-armed for the residual qty.
+
+    ``rearm_on_fill=False`` suppresses the success re-arm for the
+    intermediate chunks of a chunked exit (the last chunk re-arms, so a
+    resting stop never blocks the next chunk of the same exit).
     """
     if not symbol or not qty or qty <= 0:
         return False
@@ -2218,7 +2380,9 @@ def place_order(symbol, qty, side, reduce_only=False):
         # it flip the position past zero. Safety net for exit orders.
         data["reduce_only"] = True
 
-    if reduce_only and str(side).lower() == "sell":
+    cancelled_stops = []
+    is_exit_sell = bool(reduce_only) and str(side).lower() == "sell"
+    if is_exit_sell:
         # An exit SELL must clear this symbol's resting protective stop
         # FIRST.  The stop reserves the shares, so the broker reports
         # qty_available=0 and rejects this sell with 403 "insufficient qty
@@ -2226,7 +2390,19 @@ def place_order(symbol, qty, side, reduce_only=False):
         # TRAILING_STOP, HARD_STOP) was blocked while cfde8df7-... rested.
         # Only this symbol's protective stops are cancelled; a buy, another
         # symbol's order or a non-protective order is never touched.
-        cancel_protective_stops_before_exit(symbol)
+        cancelled_stops = cancel_protective_stops_before_exit(symbol) or []
+
+    def _rearm(reason, require_residual):
+        """Put the protective stop back - never raise, never crash the bot."""
+        if not is_exit_sell:
+            return None
+        try:
+            return rearm_protective_stop_after_exit(
+                symbol, reason, cancelled=cancelled_stops,
+                require_residual=require_residual)
+        except Exception as e:
+            print(f"   ⚠️ Re-arm error for {symbol}: {e}")
+            return None
 
     TERMINAL_FILLED = {"filled"}
     TERMINAL_DEAD = {"canceled", "expired", "rejected", "pending_cancel"}
@@ -2237,6 +2413,9 @@ def place_order(symbol, qty, side, reduce_only=False):
             print(f"   Order failed: {r.status_code} - {r.text[:100]}")
             LAST_ORDER_INFO.update({"outcome": "error", "symbol": symbol, "side": side,
                                     "requested_qty": int(qty), "status": "rejected"})
+            # The exit did NOT happen - the position is still open and the
+            # protective stop that was cancelled for it MUST come back.
+            _rearm("exit POST failed", False)
             return False
 
         order = r.json()
@@ -2273,12 +2452,19 @@ def place_order(symbol, qty, side, reduce_only=False):
         if filled_qty > 0 and status == "filled":
             print(f"   ✅ Filled: {int(filled_qty)} sh @ {order.get('filled_avg_price', '?')}")
             LAST_ORDER_INFO["outcome"] = "filled"
+            # A partial exit leaves a residual position behind: it must keep
+            # its broker-side protection (a full exit has no residual -> the
+            # re-arm is skipped).
+            if rearm_on_fill:
+                _rearm("exit filled", True)
             return True
 
         if filled_qty > 0:
             # Partial fill — some qty executed, so the exit did happen.
             print(f"   ⚠️ Partial fill: {int(filled_qty)}/{int(qty)} sh @ {order.get('filled_avg_price', '?')}")
             LAST_ORDER_INFO["outcome"] = "filled"
+            if rearm_on_fill:
+                _rearm("exit partially filled", True)
             return True
 
         # A non-terminal status here means the order is still WORKING at the
@@ -2295,6 +2481,9 @@ def place_order(symbol, qty, side, reduce_only=False):
             print(f"   ⚠️ Order still working (status={status}) — leaving it live "
                   f"(not cancelling); it may fill shortly. Will reconcile next cycle.")
             LAST_ORDER_INFO["outcome"] = "working"
+            # No re-arm here: the exit order is still live at the exchange.
+            # A protective stop would reserve the shares it covers and could
+            # stop the pending exit from filling.
             return False
 
         print(f"   ⚠️ Order not filled (status={status}). Cancelling.")
@@ -2304,10 +2493,13 @@ def place_order(symbol, qty, side, reduce_only=False):
             except Exception:
                 pass
         LAST_ORDER_INFO["outcome"] = "dead"
+        # The exit did NOT happen - the protection must come back.
+        _rearm("exit did not fill", False)
         return False
     except Exception as e:
         print(f"   Order error: {e}")
         LAST_ORDER_INFO["outcome"] = "error"
+        _rearm("exit errored", False)
     return False
 
 

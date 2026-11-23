@@ -486,6 +486,139 @@ def cancel_protective_stops_for_symbol(symbol, client=None, live=False,
     return results
 
 
+def rearm_protective_stop(symbol, stop_price, client=None, live=False,
+                          qty=None, time_in_force="day", order_type="stop",
+                          position_intent="sell_to_close", reduce_only=None,
+                          base_url=PAPER_BASE_URL, attempts=3, retry_delay=1.0,
+                          sleep=None):
+    """Put a protective sell stop BACK on the book for ``symbol``.
+
+    Why this exists
+    ---------------
+    The bot has to take its own protective stop off the book before it can
+    sell (a resting stop reserves the shares it covers).  That leaves two
+    holes:
+
+    * the exit POST **fails** -> the position is left with NO protection;
+    * the exit POST **partially fills** -> the residual qty is left with NO
+      protection.
+
+    Both are closed by placing a FRESH protective stop for the symbol's
+    CURRENT broker position qty at the **same stop price** that was in
+    force before the exit (never recomputed from a threshold - that would be
+    a policy change).
+
+    Safety
+    ------
+    * the stop qty is the position's own qty, so it can never over-sell;
+    * ``validate_stop`` refuses to stack a second stop while an order for
+      the symbol is already open;
+    * a flat position -> nothing is re-armed;
+    * this function NEVER raises: every failure is reported in the returned
+      dict (``status`` = ``placed`` / ``skipped`` / ``failed``) so the bot
+      can never crash on this path.
+
+    Returns a result dict; ``result["status"]`` is one of
+    ``"placed"``, ``"skipped"`` or ``"failed"``.
+    """
+    symbol = str(symbol or "").strip().upper()
+    if not symbol:
+        return {"action": "rearm", "symbol": symbol, "status": "failed",
+                "error": "symbol is required"}
+
+    try:
+        stop_price = float(stop_price)
+    except (TypeError, ValueError):
+        return {"action": "rearm", "symbol": symbol, "status": "failed",
+                "error": "stop_price must be a number: %r" % (stop_price,)}
+    if stop_price <= 0:
+        return {"action": "rearm", "symbol": symbol, "status": "failed",
+                "error": "stop_price must be > 0"}
+
+    if live:
+        _assert_paper(base_url)
+    try:
+        client = client or AlpacaClient(base_url=base_url)
+    except Exception as exc:
+        return {"action": "rearm", "symbol": symbol, "status": "failed",
+                "error": str(exc)}
+
+    napper = sleep if sleep is not None else __import__("time").sleep
+    attempts = max(1, int(attempts or 1))
+    last_error = None
+
+    for attempt in range(1, attempts + 1):
+        try:
+            position = client.get_position(symbol)
+        except Exception as exc:
+            return {"action": "rearm", "symbol": symbol, "status": "failed",
+                    "stop_price": stop_price, "attempts": attempt,
+                    "error": "could not read position: %s" % exc}
+
+        if not position:
+            return {"action": "rearm", "symbol": symbol, "status": "skipped",
+                    "stop_price": stop_price, "attempts": attempt,
+                    "reason": "no open position for %s - nothing to protect"
+                              % symbol}
+
+        try:
+            pos_qty = int(float(position.get("qty", 0) or 0))
+        except (TypeError, ValueError):
+            pos_qty = 0
+        if pos_qty <= 0:
+            return {"action": "rearm", "symbol": symbol, "status": "skipped",
+                    "stop_price": stop_price, "attempts": attempt,
+                    "reason": "position for %s is flat - nothing to protect"
+                              % symbol}
+
+        stop_qty = pos_qty
+        if qty is not None:
+            try:
+                stop_qty = int(qty)
+            except (TypeError, ValueError):
+                stop_qty = pos_qty
+            if stop_qty <= 0:
+                return {"action": "rearm", "symbol": symbol, "status": "skipped",
+                        "stop_price": stop_price, "attempts": attempt,
+                        "reason": "re-arm qty %s is not positive" % (qty,)}
+            # Never protect more than is held.
+            stop_qty = min(stop_qty, pos_qty)
+
+        try:
+            result = place_protective_stop(
+                symbol=symbol, qty=stop_qty, stop_price=stop_price,
+                client=client, time_in_force=time_in_force,
+                order_type=order_type, position_intent=position_intent,
+                reduce_only=reduce_only, live=live)
+        except Exception as exc:
+            last_error = str(exc)
+            if attempt < attempts:
+                # The broker may still be releasing the shares the cancelled
+                # stop reserved - give it a moment and try again.
+                try:
+                    napper(retry_delay)
+                except Exception:
+                    pass
+                continue
+            return {"action": "rearm", "symbol": symbol, "status": "failed",
+                    "stop_price": stop_price, "qty": stop_qty,
+                    "attempts": attempt, "error": last_error}
+
+        result.update({
+            "action": "rearm",
+            "status": "placed" if live else "dry-run",
+            "symbol": symbol,
+            "stop_price": stop_price,
+            "qty": stop_qty,
+            "attempts": attempt,
+        })
+        return result
+
+    return {"action": "rearm", "symbol": symbol, "status": "failed",
+            "stop_price": stop_price, "attempts": attempts,
+            "error": last_error or "re-arm failed"}
+
+
 # --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
