@@ -31,6 +31,13 @@ These tests cover the LIVE wiring:
 
 No order is ever placed; Alpaca is only ever read.
 
+2026-11-23: the broker's book is read LIVE (read-only GETs, see
+live_book_truth.py) instead of from the snapshot recorded on 2026-11-22
+(`BROKER_OPEN_POSITIONS = {"ABBV": 2.0}`). ABBV was sold on 2026-11-23, so
+that recorded snapshot had become a false expectation. The tests below now
+compare against whatever the broker actually holds, and skip cleanly when
+the broker is unreachable.
+
 Run with:
     python3 -m pytest test_journal_live_agreement.py -v
 """
@@ -48,11 +55,12 @@ sys.path.insert(0, str(HERE))
 import auto_optimizer as ao          # noqa: E402
 import bot_status_digest as digest   # noqa: E402
 import journal_matcher as jm         # noqa: E402
+import live_book_truth as lbt        # noqa: E402
 
 JOURNAL = HERE / "trade_journal.json"
 
-# Broker truth recorded 2026-11-22 (read-only Alpaca queries).
-BROKER_OPEN_POSITIONS = {"ABBV": 2.0}
+# The broker's book is NEVER a recorded snapshot here: it is read live,
+# read-only, by live_book_truth.snapshot(). See the module docstring.
 
 
 # --------------------------------------------------------------------------
@@ -107,31 +115,48 @@ def _write_learning_trade(rows, symbol, qty, entry_price, exit_price, pnl,
 # 1. the digest agrees with the broker
 # --------------------------------------------------------------------------
 def test_digest_book_equals_broker_book():
-    """The digest's journal-derived book must equal the broker's book."""
-    _journal_rows()
-    live = digest.derive_open_positions()
+    """The digest's journal-derived book must equal the broker's book.
 
-    assert live, "digest derived an empty book"
-    assert set(live) == set(BROKER_OPEN_POSITIONS)
-    for sym, qty in BROKER_OPEN_POSITIONS.items():
+    The broker's book is read LIVE (read-only GETs). It may be one
+    position, none, or five: the digest has to agree with whatever the
+    broker holds, today and after the next trade.
+    """
+    rows = _journal_rows()
+    snap = lbt.snapshot()
+    if snap is None:
+        pytest.skip("broker not reachable")
+    if lbt.journal_is_behind_broker(rows, snap):
+        pytest.skip("journal has not recorded the broker's newest fill yet")
+
+    live = digest.derive_open_positions()
+    broker = {s: float(q) for s, q in snap["open_positions"].items()}
+
+    assert set(live) == set(broker)
+    for sym, qty in broker.items():
         assert live[sym]["qty"] == pytest.approx(qty)
-        assert live[sym]["avg_price"] == pytest.approx(288.14)
+        assert live[sym]["avg_price"] > 0
         assert live[sym]["opened_at"]
+
+    # The digest's book is derived from the JOURNAL, so it must also equal
+    # the journal's own reconciled book -- otherwise an empty digest book
+    # would pass silently on a flat account.
+    _out, summary = jm.reconcile(rows)
+    journal_book = {p["symbol"]: float(p["qty"])
+                    for p in summary["open_positions"]}
+    assert {s: float(v["qty"]) for s, v in live.items()} == journal_book
 
 
 def test_digest_book_matches_live_alpaca_positions():
     """Same check against a read-only Alpaca /v2/positions call."""
-    _journal_rows()
-    try:
-        import rebuild_journal
-    except ImportError:
-        pytest.skip("rebuild_journal not importable")
-    truth = rebuild_journal.broker_truth(timeout=20)
-    if not truth.get("reachable"):
-        pytest.skip(f"broker not reachable: {truth.get('error')}")
+    rows = _journal_rows()
+    snap = lbt.snapshot()
+    if snap is None:
+        pytest.skip("broker not reachable")
+    if lbt.journal_is_behind_broker(rows, snap):
+        pytest.skip("journal has not recorded the broker's newest fill yet")
 
     live = digest.derive_open_positions()
-    broker = {s: float(q) for s, q in truth["open_positions"].items()}
+    broker = {s: float(q) for s, q in snap["open_positions"].items()}
     assert set(live) == set(broker)
     for sym, qty in broker.items():
         assert live[sym]["qty"] == pytest.approx(qty)
@@ -147,18 +172,27 @@ def test_consumers_do_not_depend_on_the_static_snapshot():
     Proved BEHAVIOURALLY: move the snapshot away and check both consumers
     still work and still agree with the broker.
     """
-    _journal_rows()
+    rows = _journal_rows()
     snapshot = HERE / "trade_journal_matched.json"
     if not snapshot.exists():
         pytest.skip("trade_journal_matched.json not present")
+
+    snap = lbt.snapshot()
+    if snap is None:
+        pytest.skip("broker not reachable")
+    if lbt.journal_is_behind_broker(rows, snap):
+        pytest.skip("journal has not recorded the broker's newest fill yet")
+    broker = {s: float(q) for s, q in snap["open_positions"].items()}
 
     hidden = snapshot.with_suffix(".json.hidden-for-test")
     os.rename(snapshot, hidden)
     try:
         live = digest.derive_open_positions()
-        assert live, "digest derived an empty book without the snapshot"
-        assert set(live) == set(BROKER_OPEN_POSITIONS)
-        assert live["ABBV"]["qty"] == pytest.approx(2.0)
+        assert set(live) == set(broker), (
+            f"digest book {sorted(live)} != broker book {sorted(broker)} "
+            "without the static snapshot")
+        for sym, qty in broker.items():
+            assert live[sym]["qty"] == pytest.approx(qty)
 
         journal = ao.load_journal()
         assert isinstance(journal, list) and journal
@@ -231,6 +265,11 @@ def test_future_trade_reconciles_to_zero_open_positions():
     ZERO open positions for that symbol.
     """
     rows = _journal_rows()
+    # The book that is open BEFORE the future trade (live, not a snapshot).
+    _before, before_summary = jm.reconcile(rows)
+    before_book = {p["symbol"]: float(p["qty"])
+                   for p in before_summary["open_positions"]}
+
     symbol = "ZZTEST"
     _write_learning_trade(rows, symbol, qty=10, entry_price=100.0,
                           exit_price=110.0, pnl=100.0,
@@ -239,9 +278,12 @@ def test_future_trade_reconciles_to_zero_open_positions():
 
     out, summary = jm.reconcile(rows)
 
-    assert summary["open_position_count"] == 1, summary["open_positions"]
-    assert summary["open_positions"][0]["symbol"] == "ABBV"
     assert not any(p["symbol"] == symbol for p in summary["open_positions"])
+    # The book that was open before the new trade is untouched by it.
+    after_book = {p["symbol"]: float(p["qty"])
+                  for p in summary["open_positions"]}
+    assert after_book == before_book
+    assert summary["open_position_count"] == len(before_book)
 
     # The exit leg itself is closed and attributed to its entry.
     sell = next(r for r in out
@@ -305,6 +347,11 @@ def test_future_partial_take_leaves_only_the_residual_open():
 def test_digest_book_stays_right_after_a_future_trade():
     """The digest must agree with the broker AFTER a future trade too."""
     rows = _journal_rows()
+    # The book that is open BEFORE the future trade.
+    _before, before_summary = jm.reconcile(rows)
+    before_book = {p["symbol"]: float(p["qty"])
+                   for p in before_summary["open_positions"]}
+
     symbol = "ZZTEST3"
     _write_learning_trade(rows, symbol, qty=10, entry_price=100.0,
                           exit_price=110.0, pnl=100.0,
@@ -313,9 +360,20 @@ def test_digest_book_stays_right_after_a_future_trade():
 
     out, summary = jm.reconcile(rows)
     assert not any(p["symbol"] == symbol for p in summary["open_positions"])
-    # The live ABBV position is untouched by the new trade.
-    assert summary["open_position_count"] == 1
-    assert summary["open_positions"][0]["symbol"] == "ABBV"
+    # The position that was open before the new trade is untouched by it.
+    after_book = {p["symbol"]: float(p["qty"])
+                  for p in summary["open_positions"]}
+    assert after_book == before_book
+    assert summary["open_position_count"] == len(before_book)
+
+    # ...and that book is the BROKER's book (read live, read-only).
+    snap = lbt.snapshot()
+    if snap is None:
+        pytest.skip("broker not reachable")
+    if lbt.journal_is_behind_broker(rows, snap):
+        pytest.skip("journal has not recorded the broker's newest fill yet")
+    broker = {s: float(q) for s, q in snap["open_positions"].items()}
+    assert before_book == broker
 
 
 # --------------------------------------------------------------------------

@@ -17,6 +17,16 @@ These tests are OFFLINE: every broker view is a SYNTHETIC fixture, the
 live Alpaca API is never called and every file the module writes is
 redirected into a tmp dir.
 
+The two LIVE-BOOK tests at the bottom are the exception: they compare the
+runtime's view with the BROKER's own book, read live with read-only GETs
+(see live_book_truth.py). They skip cleanly when the broker is unreachable.
+
+2026-11-23: those two tests asserted a RECORDED snapshot of the broker's
+book (223 closed exit-orders, +$39,175.77). ABBV was sold on 2026-11-23,
+so the broker's book is now 224 exit-orders and the recorded numbers were
+a false expectation. The expectations are now derived from the broker at
+run time instead.
+
 Run:
     venv/bin/python3 -m pytest test_evolution_broker_truth.py -q
 """
@@ -33,6 +43,7 @@ os.environ.setdefault("ALPACA_API_SECRET", "test-secret")
 
 import learning      # noqa: E402
 import evolution     # noqa: E402
+import live_book_truth as lbt  # noqa: E402
 
 
 # --------------------------------------------------------------------------
@@ -392,28 +403,78 @@ def test_journal_only_rows_are_not_broker_truth(monkeypatch, isolated):
 # --------------------------------------------------------------------------
 # 3. the live book really is the broker's
 # --------------------------------------------------------------------------
+def _live_book_expectation():
+    """The BROKER's closed book, live, at the artifact's own horizon.
+
+    The runtime reads the generated ledger artifact (broker_fills.json),
+    which is refreshed on its own schedule. The broker's book may be
+    ahead of that artifact by the trades that happened since the last
+    refresh, so the expectation is the broker's book AS OF the artifact's
+    last fill: the artifact must be a faithful copy of the broker's
+    execution ledger, never a stale or invented book.
+
+    Returns (live_book_rows, horizon) or None when the broker or the
+    artifact is unavailable.
+    """
+    snap = lbt.snapshot()
+    if snap is None:
+        return None
+    artifact = lbt.artifact_fills()
+    if not artifact:
+        return None
+    upto = lbt.horizon(artifact)
+    rows, _positions = lbt.closed_book(lbt.truncate(snap["fills"], upto))
+    return rows, upto
+
+
 def test_live_book_is_the_brokers_book():
     """The live artifacts must agree with the broker, not the stale book.
 
-    This is the identity the whole rewiring exists for: 223 closed
-    exit-orders, +$39,175.77 of realised P&L and a ~61% win rate.
+    This is the identity the whole rewiring exists for: the broker's
+    closed exit-orders, their realised P&L and their win rate -- read
+    LIVE (read-only Alpaca GETs), never from a recorded snapshot.
     """
+    expectation = _live_book_expectation()
+    if expectation is None:
+        pytest.skip("broker or broker ledger artifact not available")
+    live_rows, _horizon = expectation
+    live = lbt.book_stats(live_rows)
+
     trades = learning.load_trades()
     broker = [t for t in trades
               if t.get("source") == "broker_ledger" and t.get("closed")]
     if not broker:
         pytest.skip("broker artifact not available")
+    view = lbt.book_stats(broker)
 
-    pnl = sum(float(t.get("pnl") or 0) for t in broker)
-    wins = sum(1 for t in broker if float(t.get("pnl") or 0) > 0)
-    assert len(broker) == 223
-    assert round(pnl, 2) == 39175.77
-    assert 60.0 < (wins / len(broker) * 100) < 62.0
+    # The artifact's book IS the broker's book: same trades, same money.
+    assert view["count"] == live["count"]
+    assert view["pnl"] == pytest.approx(live["pnl"], abs=0.01)
+    assert view["win_rate"] == pytest.approx(live["win_rate"], abs=1e-6)
+    # A sanity floor, so a broken aggregation cannot pass by agreeing
+    # with a broken expectation.
+    assert 40.0 < (view["win_rate"] * 100) < 80.0
+
+    # Per symbol, the broker's numbers are the numbers that get tuned.
+    assert set(view["symbol_stats"]) == set(live["symbol_stats"])
+    for symbol, expected in live["symbol_stats"].items():
+        got = view["symbol_stats"][symbol]
+        assert got["n"] == expected["n"]
+        assert got["wins"] == expected["wins"]
+        assert got["losses"] == expected["losses"]
+        assert got["pnl"] == pytest.approx(expected["pnl"], abs=0.01)
 
     stats = learning.broker_symbol_stats()
-    assert sum(s["n"] for s in stats.values()) == 223
-    assert stats["SLV"]["n"] == 25
-    assert stats["SLV"]["pnl"] == pytest.approx(44921.28, abs=0.01)
+    assert sum(s["n"] for s in stats.values()) == live["count"]
+    for symbol, expected in live["symbol_stats"].items():
+        assert stats[symbol]["n"] == expected["n"]
+        assert stats[symbol]["pnl"] == pytest.approx(expected["pnl"], abs=0.01)
+
+    # ...and it is NOT the journal's stale book.
+    import journal_matcher as jm
+    _out, journal_summary = jm.reconcile(learning.load_raw_journal())
+    assert round(view["pnl"], 2) != round(journal_summary["realised_pnl_total"], 2), \
+        "the artifact is the journal's stale book, not the broker's"
 
 
 def test_evolution_sees_the_broker_book_end_to_end():
@@ -422,7 +483,13 @@ def test_evolution_sees_the_broker_book_end_to_end():
     if not truth["broker"]:
         pytest.skip("broker artifact not available")
 
+    expectation = _live_book_expectation()
+    if expectation is None:
+        pytest.skip("broker or broker ledger artifact not available")
+    live_rows, _horizon = expectation
+    live = lbt.book_stats(live_rows)
+
     assert truth["source"] == "broker_ledger"
-    assert len(truth["trades"]) == 223
+    assert len(truth["trades"]) == live["count"]
     assert round(sum(float(t.get("pnl") or 0) for t in truth["trades"]), 2) \
-        == 39175.77
+        == pytest.approx(live["pnl"], abs=0.01)

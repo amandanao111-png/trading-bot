@@ -13,13 +13,23 @@ These tests cover journal_matcher.reconcile():
   * simple FIFO match
   * partial take (exit qty < BUY qty) leaving a residual open position
   * exit with no matching BUY -> flagged, NOT counted as an open position
-  * the live ABBV BUY is still open after reconciliation
+  * a BUY row with no exit leg stays open after reconciliation
+  * the REAL journal's open book equals the BROKER's open book (live)
   * reconciliation of total realised pnl against the broker truth, with the
     residual gap reported rather than papered over
 
-No network: every test builds its own rows. The broker-truth reconciliation
-test uses the broker constants recorded on 2026-11-22 and skips the live
-comparison when the API is unreachable.
+No network for the unit tests: every one of them builds its own rows. The
+live-book tests read the broker's OWN state with read-only GETs (see
+live_book_truth.py) and SKIP when the broker is unreachable.
+
+2026-11-23: the live-book tests used to assert a RECORDED snapshot of the
+broker's book (`BROKER_OPEN_POSITIONS = {"ABBV": 2.0}`, `BROKER_FILLS =
+1879`, both taken on 2026-11-22). ABBV was sold on 2026-11-23, so from
+that moment on those fixtures asserted a book the broker does not hold and
+the suite failed for a reason that had nothing to do with the code under
+test. A recorded snapshot is a false test: it goes stale the moment a
+position opens or closes. Every live expectation is now read from the
+broker at run time instead.
 
 Run with:
     python3 -m pytest test_journal_matcher.py -v
@@ -35,12 +45,11 @@ import pytest
 HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))
 
-import journal_matcher as jm  # noqa: E402
+import journal_matcher as jm      # noqa: E402
+import live_book_truth as lbt  # noqa: E402
 
-# Broker truth recorded 2026-11-22 (read-only Alpaca queries, see
-# pnl_reconciled.py): exactly one open position, ABBV +2 @ 288.14.
-BROKER_OPEN_POSITIONS = {"ABBV": 2.0}
-BROKER_FILLS = 1879
+# The broker's book is NEVER a recorded snapshot here: it is read live,
+# read-only, by live_book_truth.snapshot(). See the module docstring.
 
 
 def _row(ts, typ, symbol, qty, price, pnl=0.0, **extra):
@@ -216,7 +225,7 @@ def test_pnl_fingerprint_matches_the_right_entry():
 
 
 # --------------------------------------------------------------------------
-# 4. the live ABBV BUY is still open
+# 4. an open BUY stays open
 # --------------------------------------------------------------------------
 def test_live_abbv_buy_stays_open():
     rows = [
@@ -262,18 +271,38 @@ def test_reconcile_is_idempotent():
     assert _norm(twice) == _norm(thrice)
 
 
-def test_live_abbv_buy_stays_open_in_the_real_journal():
-    """Against the real trade_journal.json: exactly one open position."""
+def test_live_journal_book_equals_the_brokers_open_book():
+    """Against the real trade_journal.json: the open book IS the broker's.
+
+    (formerly test_live_abbv_buy_stays_open_in_the_real_journal)
+
+    The expectation is read LIVE from the broker (read-only GETs): the
+    book the journal reconciles to must be the book the broker holds --
+    one position, none, or five. A recorded snapshot goes stale the
+    moment a position opens or closes, which is exactly what this test
+    must survive.
+    """
     journal = HERE / "trade_journal.json"
     if not journal.exists():
         pytest.skip("trade_journal.json not present")
     rows = json.loads(journal.read_text())
     out, summary = jm.reconcile(rows)
 
-    assert summary["open_position_count"] == 1, summary["open_positions"]
-    pos = summary["open_positions"][0]
-    assert pos["symbol"] == "ABBV"
-    assert pos["qty"] == pytest.approx(2.0)
+    snap = lbt.snapshot()
+    if snap is None:
+        pytest.skip("broker not reachable")
+
+    # The bot writes the journal row AFTER the fill, so for a moment the
+    # broker holds a trade the journal does not know about yet. Comparing
+    # the two books inside that window is a false failure -- skip it.
+    if lbt.journal_is_behind_broker(rows, snap):
+        pytest.skip("journal has not recorded the broker's newest fill yet")
+
+    broker_open = {s: float(q) for s, q in snap["open_positions"].items()}
+    journal_open = {p["symbol"]: float(p["qty"])
+                    for p in summary["open_positions"]}
+    assert journal_open == broker_open
+    assert summary["open_position_count"] == len(broker_open)
 
     # No exit row may be left looking like an open position.
     for row in out:
@@ -304,31 +333,30 @@ def test_realised_pnl_reconciles_against_broker_truth_with_gap_reported():
                 and r.get("closed") and not jm.is_phantom(r))
     assert total == pytest.approx(summary["realised_pnl_total"])
 
-    # The journal's open book equals the broker's open book.
+    # The journal's open book equals the broker's open book (LIVE).
+    snap = lbt.snapshot()
+    if snap is None:
+        pytest.skip("broker not reachable")
+    if lbt.journal_is_behind_broker(rows, snap):
+        pytest.skip("journal has not recorded the broker's newest fill yet")
+
     journal_open = {p["symbol"]: float(p["qty"])
                     for p in summary["open_positions"]}
-    assert journal_open == BROKER_OPEN_POSITIONS
+    broker_open = {s: float(q) for s, q in snap["open_positions"].items()}
+    assert journal_open == broker_open
 
-    # Live broker truth (read-only). Skipped when unreachable.
-    try:
-        import rebuild_journal
-    except ImportError:
-        pytest.skip("rebuild_journal not importable")
-    truth = rebuild_journal.broker_truth(timeout=15)
-    if not truth.get("reachable"):
-        pytest.skip(f"broker not reachable: {truth.get('error')}")
+    # Live broker truth (read-only). The broker's own fills must net out
+    # to its own open book.
+    assert snap["balance_test_pass"], snap["balance_test_mismatches"]
+    assert snap["fills_count"] > 0
 
-    assert truth["open_positions"] == BROKER_OPEN_POSITIONS
-    assert truth["fills"] == BROKER_FILLS
-    assert truth["balance_test_pass"], truth["balance_test_mismatches"]
-
-    gap = truth["realised_pnl_cash_basis"] - summary["realised_pnl_total"]
-    # The gap is disclosed: it is large because the journal holds 214 rows
-    # against 1,879 broker fills.
+    gap = snap["realised_pnl_cash_basis"] - summary["realised_pnl_total"]
+    # The gap is disclosed: it is large because the journal holds far
+    # fewer rows than the broker has fills.
     assert gap > 0
-    assert summary["rows_in"] < truth["fills"]
+    assert summary["rows_in"] < snap["fills_count"]
     # The reconciled journal is internally consistent (no exit row open).
-    assert summary["open_position_count"] == len(BROKER_OPEN_POSITIONS)
+    assert summary["open_position_count"] == len(broker_open)
 
 
 if __name__ == "__main__":
