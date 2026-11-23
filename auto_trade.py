@@ -36,7 +36,7 @@ load_dotenv()
 
 # Import learning module
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from learning import record_trade, analyze_performance, get_optimal_confidence, get_weekly_report, load_stats, load_journal
+from learning import record_trade, analyze_performance, get_optimal_confidence, get_weekly_report, load_stats, load_journal, broker_symbol_stats
 
 # Event guard — blocks or halves NEW entries around CPI/PPI/FOMC.
 # Imports are wrapped: a guard that cannot load must degrade to "no event
@@ -119,30 +119,49 @@ MIN_CONFIDENCE = 35         # Default threshold for other signals
 
 
 def kelly_position_pct(symbol):
-    """Half-Kelly position sizing per symbol. Conservative defaults for unknown symbols.
+    """Half-Kelly position sizing per symbol, from the BROKER's book.
+
+    2026-11-23 (BLACKLIST_KELLY_HANDOFF.md): the win rate, the sample
+    size, the average win and the average loss all used to come from
+    `learned_stats.json` plus the RAW journal -- the STALE book (79
+    trades, -$6,563 of P&L, a `null` win rate). This function sizes
+    EVERY live BUY (`auto_trade.py:2663`), so a wrong win rate sizes
+    every position in the account wrong.
+
+    The broker now owns all four numbers, through
+    `learning.broker_symbol_stats()` -- the single definition of broker
+    truth. The journal still owns `signal` / `confidence` / `reasons`;
+    this function never touches them.
+
+    Degrades safely: when the broker view is unavailable it returns the
+    conservative 0.5% probe size. A missing artifact must never size a
+    position on garbage, and must never take the bot down.
+
     Returns fractional position size (e.g., 0.02 = 2% of portfolio).
-    Based on closed-trade history. Negative Kelly = minimal probe size (0.5%).
+    Negative Kelly = minimal probe size (0.5%).
     """
     try:
-        stats = load_stats().get("symbol_stats", {}).get(symbol, {})
-        n = stats.get("total", 0)
+        stats = broker_symbol_stats()
+        if not stats:
+            # Broker truth unavailable -> conservative probe size, never
+            # a size derived from the stale book.
+            return 0.005
+
+        data = stats.get(symbol)
+        if not data:
+            return 0.01  # 1% default for symbols without broker history
+
+        n = data.get("n", 0)
         if n < 3:
             return 0.01  # 1% default for symbols without history
 
-        p = stats.get("wins", 0) / n
+        p = data.get("win_rate") or 0.0
         q = 1 - p
         if q <= 0 or p <= 0:
             return 0.005
 
-        journal = load_journal()
-        sym_trades = [t for t in journal if t.get("symbol") == symbol and t.get("closed")]
-        sym_wins = [t.get("pnl", 0) for t in sym_trades if t.get("pnl", 0) > 0]
-        sym_losses = [abs(t.get("pnl", 0)) for t in sym_trades if t.get("pnl", 0) < 0]
-
-        if not sym_wins or not sym_losses:
-            return 0.01
-        aw = sum(sym_wins) / len(sym_wins)
-        al = sum(sym_losses) / len(sym_losses)
+        aw = data.get("avg_win") or 0.0
+        al = data.get("avg_loss") or 0.0
         if al == 0 or aw == 0:
             return 0.01
 
@@ -154,7 +173,7 @@ def kelly_position_pct(symbol):
         # Half-Kelly, capped at 3% (down from 15%)
         return max(0.005, min(kelly * 0.5, 0.03))
     except Exception:
-        return 0.01  # Safe default on any error
+        return 0.005  # Safe default on any error
 STOP_LOSS_PCT = 0.02       # 2% stop
 TAKE_PROFIT_PCT = 0.08     # 8% take profit (sell remaining after 5% partial)
 
@@ -1047,58 +1066,74 @@ class Indicators:
 
 
 def get_auto_blacklist():
-    """Compute dynamic blacklist from historical stats.
-    Symbols with enough trades AND poor performance get auto-blacklisted.
+    """Compute the dynamic blacklist from the BROKER's book.
+
+    2026-11-23 (BLACKLIST_KELLY_HANDOFF.md): this used to read
+    `learned_stats.json` -- a running tally of the RAW journal (79
+    trades, -$6,563 of P&L, a `null` win rate) -- plus the RAW journal's
+    own P&L for the loss-outlier rule. The stale book blacklisted the
+    account's single biggest winner (SLV: 25 broker trades, +$44,921)
+    while letting through names the broker says are losers.
+
+    The broker now owns every number in this function:
+      * the STANDARD rule (win rate < 50% AND P&L < -$100, n >= 3) uses
+        the broker's per-symbol total / wins / P&L;
+      * the LOSS-OUTLIER rule (a single loss > 3x the symbol's average
+        win = dangerous tail risk) uses the broker's avg win vs max
+        loss, not the raw journal's.
+    The journal still owns `signal` / `confidence` / `reasons`; this
+    function never touches them.
+
+    Degrades safely: when the broker view is unavailable the blacklist
+    is EMPTY. An empty blacklist blocks nothing -- a missing artifact
+    must never silently block a trade, and must never take the bot down.
+
     Returns a set of symbols to skip.
     """
     if not AUTO_BLACKLIST_ENABLED:
         return set()
 
-    try:
-        stats = load_stats()
-        symbol_stats = stats.get("symbol_stats", {})
-    except Exception:
-        return set()
-
     blacklist = set()
-    for symbol, data in symbol_stats.items():
-        if not isinstance(data, dict):
-            continue
-        total = data.get("total", 0)
-        wins = data.get("wins", 0)
-        pnl = data.get("pnl", 0)
-        if total < AUTO_BLACKLIST_MIN_TRADES:
-            continue
-        win_rate = wins / total if total > 0 else 0
+    source = "unavailable"
+    try:
+        stats = broker_symbol_stats()
+    except Exception:
+        stats = {}
 
-        # Standard rule: WR <50% AND P&L < -$100
-        standard_blacklist = (win_rate < AUTO_BLACKLIST_MAX_WIN_RATE
-                             and pnl < AUTO_BLACKLIST_MAX_PNL)
+    if stats:
+        source = "broker"
+        for symbol, data in stats.items():
+            if not isinstance(data, dict):
+                continue
+            total = data.get("n", 0)
+            if total < AUTO_BLACKLIST_MIN_TRADES:
+                continue
+            win_rate = data.get("win_rate") or 0.0
+            pnl = data.get("pnl") or 0.0
 
-        # Loss-outlier rule (Tier 1.2 enhancement): if any single loss > 3x avg win,
-        # the symbol has dangerous tail risk even with high WR. Blacklist regardless of WR.
-        # Catches PFE-type patterns (80% WR but one $437 loss wipes all $28 wins).
-        journal = load_journal()
-        sym_trades = [t for t in journal if t.get("symbol") == symbol and t.get("closed")]
-        sym_losses = [abs(t.get("pnl", 0)) for t in sym_trades if t.get("pnl", 0) < 0]
-        sym_wins = [t.get("pnl", 0) for t in sym_trades if t.get("pnl", 0) > 0]
-        outlier_blacklist = False
-        if sym_losses and sym_wins:
-            avg_win = sum(sym_wins) / len(sym_wins)
-            max_loss = max(sym_losses) if sym_losses else 0
-            if avg_win > 0 and max_loss > 3 * avg_win:
-                outlier_blacklist = True
+            # Standard rule: WR <50% AND P&L < -$100
+            standard_blacklist = (win_rate < AUTO_BLACKLIST_MAX_WIN_RATE
+                                  and pnl < AUTO_BLACKLIST_MAX_PNL)
 
-        if standard_blacklist or outlier_blacklist:
-            blacklist.add(symbol)
+            # Loss-outlier rule (Tier 1.2 enhancement): if any single loss > 3x avg win,
+            # the symbol has dangerous tail risk even with high WR. Blacklist regardless of WR.
+            # Catches PFE-type patterns (80% WR but one $437 loss wipes all $28 wins).
+            # Now measured on the BROKER's P&L (avg win vs max loss per symbol),
+            # not on the raw journal's.
+            avg_win = data.get("avg_win") or 0.0
+            max_loss = data.get("max_loss") or 0.0
+            outlier_blacklist = bool(avg_win > 0 and max_loss > 3 * avg_win)
+
+            if standard_blacklist or outlier_blacklist:
+                blacklist.add(symbol)
 
     # Persist for inspection
     try:
-        import json as _json
         with open(AUTO_BLACKLIST_FILE, "w") as f:
-            _json.dump({"blacklist": sorted(list(blacklist)),
-                        "generated": __import__("datetime").datetime.now().isoformat()},
-                       f, indent=2)
+            json.dump({"blacklist": sorted(list(blacklist)),
+                       "generated": datetime.now().isoformat(),
+                       "source": source},
+                      f, indent=2)
     except Exception:
         pass
 

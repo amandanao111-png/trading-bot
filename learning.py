@@ -220,6 +220,106 @@ def load_trades():
     return _broker_trades(trades)
 
 
+def broker_symbol_stats():
+    """Per-symbol performance stats, from the BROKER view only.
+
+    2026-11-23 (BLACKLIST_KELLY_HANDOFF.md): this is the ONE definition
+    of broker truth for the per-symbol numbers. `auto_trade.py` calls
+    this instead of importing `broker_view` itself, so the broker's
+    P&L is read in exactly one place.
+
+    Why it exists: the LIVE BUY path had two consumers that were still
+    reading the STALE book -- `auto_trade.get_auto_blacklist()` (which
+    skips a symbol's entries entirely) and `auto_trade.kelly_position_pct()`
+    (which sizes EVERY live BUY). Both read `learned_stats.json`, a
+    running tally of the RAW journal: 79 trades, -$6,563 of P&L and a
+    `null` win rate. The broker's book is 223 closed exit-orders,
+    +$39,175.77 and a 61.71% win rate.
+
+    The broker owns quantity, price and realised P&L; the journal owns
+    `signal` / `confidence` / `reasons`. This function only ever reads
+    the broker's numbers -- it never writes anything back.
+
+    Returns a dict: symbol -> {
+        "n", "wins", "losses", "flat", "pnl", "win_rate",
+        "avg_win", "avg_loss", "max_loss",
+    }
+
+    Returns {} when the broker view is unavailable. The caller MUST
+    then degrade conservatively (empty blacklist, probe-sized entries)
+    rather than size or block on the stale journal -- a missing
+    artifact must never silently block a trade and must never take the
+    bot down. `LAST_LEDGER` carries the diagnostics of the last read.
+    """
+    global LAST_LEDGER
+    try:
+        trades = load_trades()
+    except Exception as exc:
+        LAST_LEDGER = dict(LAST_LEDGER or {})
+        LAST_LEDGER.update({"symbol_stats_ok": False,
+                             "symbol_stats_error": repr(exc)})
+        return {}
+
+    # Only BROKER-derived rows count. `load_trades()` falls back to the
+    # reconciled / raw journal when the ledger artifact is missing, and
+    # that fallback is exactly the stale book this function exists to
+    # replace -- so it is excluded rather than silently used.
+    broker_trades = [t for t in trades
+                     if isinstance(t, dict)
+                     and t.get("source") == "broker_ledger"
+                     and t.get("closed")]
+    if not broker_trades:
+        LAST_LEDGER = dict(LAST_LEDGER or {})
+        LAST_LEDGER.update({"symbol_stats_ok": False,
+                             "symbol_stats_error": "no broker trades"})
+        return {}
+
+    buckets = defaultdict(lambda: {"n": 0, "wins": 0, "losses": 0, "flat": 0,
+                                   "pnl": 0.0, "win_sum": 0.0,
+                                   "loss_sum": 0.0, "max_loss": 0.0})
+    for trade in broker_trades:
+        symbol = trade.get("symbol")
+        if not symbol:
+            continue
+        pnl = _num(trade.get("pnl"))
+        bucket = buckets[symbol]
+        bucket["n"] += 1
+        bucket["pnl"] += pnl
+        if pnl > 0:
+            bucket["wins"] += 1
+            bucket["win_sum"] += pnl
+        elif pnl < 0:
+            bucket["losses"] += 1
+            bucket["loss_sum"] += abs(pnl)
+            if abs(pnl) > bucket["max_loss"]:
+                bucket["max_loss"] = abs(pnl)
+        else:
+            bucket["flat"] += 1
+
+    stats = {}
+    for symbol, bucket in buckets.items():
+        n = bucket["n"]
+        stats[symbol] = {
+            "n": n,
+            "wins": bucket["wins"],
+            "losses": bucket["losses"],
+            "flat": bucket["flat"],
+            "pnl": round(bucket["pnl"], 6),
+            "win_rate": (bucket["wins"] / n) if n else 0.0,
+            "avg_win": (bucket["win_sum"] / bucket["wins"]) if bucket["wins"] else 0.0,
+            "avg_loss": (bucket["loss_sum"] / bucket["losses"]) if bucket["losses"] else 0.0,
+            "max_loss": round(bucket["max_loss"], 6),
+        }
+
+    LAST_LEDGER = dict(LAST_LEDGER or {})
+    LAST_LEDGER.update({
+        "symbol_stats_ok": True,
+        "symbol_stats_symbols": len(stats),
+        "symbol_stats_trades": sum(s["n"] for s in stats.values()),
+    })
+    return stats
+
+
 def save_journal(journal):
     """Save the RAW trade journal.
 
