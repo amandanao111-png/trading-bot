@@ -135,7 +135,7 @@ _(updated as work proceeds)_
 ## LEFT
 
 - [x] Nothing outstanding in the fix itself.
-- [ ] **Restart of the running bot is PENDING** — see the restart section below.
+- [x] **Restart DONE** (12:28 UTC, before the 13:45 deadline) — proof below.
 - [ ] *Out of scope, noted for the parent:* the bot's own `HARD_STOP` still
       duplicates the broker-side stop (both at -2% / 282.38). Now that the exit
       path cancels the broker stop before selling, the two no longer fight —
@@ -149,7 +149,53 @@ _(updated as work proceeds)_
 
 ## COMMIT HASH
 
-_(filled in after committing)_
+**`79c02a8aae40a81cc48145f154892f7850aebb63`** — `fix: cancel the symbol's
+protective stop before placing an exit sell`
+
+Files in the commit (5 — nothing else, no runtime JSON churn):
+
+| file | change |
+|---|---|
+| `auto_trade.py` | +104 (guarded import, `protective_stop_client()`, `cancel_protective_stops_before_exit()`, hook in `place_order()`) |
+| `protective_stop.py` | +108/-2 (`find_protective_stops()`, `cancel_protective_stops_for_symbol()`, 2 constants, docstring) |
+| `test_protective_stop.py` | +87 (8 new helper tests) |
+| `test_protective_stop_exit.py` | new file, +13 exit-path tests |
+| `PROTECTIVE_STOP_EXIT_FIX_HANDOFF.md` | this file |
+
+Deliberately NOT committed: `auto_blacklist.json`, `disabled_features.json`,
+`earnings_sentiment.json`, `evolution.json`, `position_state.json`,
+`symbol_position.json`, `time_blocklist.json`, `v7_journal.json` (runtime
+churn), and the pre-existing untracked `pnl_*.py` / `broker_ledger_step2_draft.py`
+/ `evolution_feature_gate_draft.py` scratch files.
+
+**NOT PUSHED.** Branch `main` is 21 commits ahead of `origin/main`.
+
+---
+
+## RESTART PROOF (12:28 UTC)
+
+Restarted the way the previous child did: `launchctl kickstart -k
+gui/501/ai.nova.trading-bot` (the LaunchAgent runs
+`trading_bot/run_bot.sh` → `python -u auto_trade.py`).
+
+| # | check | expected | observed | ✓ |
+|---|---|---|---|---|
+| 1 | new PID | ≠ 27029 | **48536** | ✓ |
+| 2 | start time LATER than `auto_trade.py` mtime | start > 12:26:44 | start **12:28:37**, mtime **12:26:44** (+117 s) | ✓ |
+| 3 | ABBV still long 2 @ 288.14 | qty=2, avg=288.14 | qty=**2**, avg_entry_price=**288.14**, side=long | ✓ |
+| 4 | `qty_available` still 0 | 0 | **0** (stop still reserving) | ✓ |
+| 5 | `cfde8df7` still `status=new` | new | **new** (qty=2, stop=282.38, sell_to_close, day) | ✓ |
+| 6 | `GET /v2/orders?status=open` | exactly 1 order | **1** — only `cfde8df7-69f0-4184-bbb0-afc8c07cbd12` | ✓ |
+| 7 | `trades.err.log` unchanged | md5 `d0824e9eeb499326f02f019141a719da` | **d0824e9eeb499326f02f019141a719da** (mtime still Oct 24 14:42) | ✓ |
+
+Extra: `trades.log` shows the new process booting cleanly
+(`🚀 Starting V9 Trading Loop` / `⏰ 07:28 ET - Market CLOSED`); the process
+is alive (stat S) and `auto_trade.lock` now holds **48536**. The market is
+closed (07:28 ET), so no trading cycle ran on restart — the restart itself
+placed, cancelled and modified **no** order.
+
+`cfde8df7` was **never** touched by me: only read-only `GET /v2/orders` and
+`GET /v2/positions/ABBV` were issued.
 
 ---
 
