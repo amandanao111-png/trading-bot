@@ -1744,6 +1744,203 @@ def record_buy_journal_row(symbol, qty, signal_price, signal, confidence, reason
     return None
 
 
+def exit_row_confidence(exit_reason, analysis=None, position=None):
+    """The confidence a SELL journal row must carry.
+
+    A journal row's `confidence` is the confidence of the SIGNAL that
+    produced the row.  For an exit that signal is the exit signal:
+
+      * REVERSE_SIGNAL is caused by the cycle's analysis, so the analysis
+        confidence IS the exit confidence - the bot logs the very same
+        number ("EXIT: REVERSE_SIGNAL SELL signal @ 65% confidence").  The
+        old code read `confidence` off the POSITION dict, which never has
+        that key, so every exit row recorded a hard-coded 50 while the log
+        said 65 (2026-11-23 ABBV).
+      * Rule-driven exits (HARD_STOP, TAKE_PROFIT, PARTIAL_TAKE, ...) are
+        not caused by a signal, so they keep the position's stored
+        confidence (50 when there is none).
+    """
+    if analysis and str(exit_reason or "").upper() == "REVERSE_SIGNAL":
+        try:
+            conf = float(analysis.get("confidence") or 0)
+        except (TypeError, ValueError):
+            conf = 0
+        if conf > 0:
+            return int(conf)
+    try:
+        conf = (position or {}).get("confidence")
+        if conf is not None:
+            return int(conf)
+    except (TypeError, ValueError):
+        pass
+    return 50
+
+
+def resolve_sell_fill_price(signal_price, fill_info):
+    """Resolve the price a SELL journal row must carry.
+
+    Returns (price, filled_avg_price, fill_price).
+
+    The journal is the source of truth for realised P&L
+    (journal_matcher.reconciled_view, bot_status_digest.derive_open_positions),
+    so a SELL row's `price` must be the REAL fill price Alpaca charged -
+    not the quote the exit decision was made on.  2026-11-23: the ABBV exit
+    was journalled at the quote 288.0818 while Alpaca actually filled 2 sh
+    @ 288.02, so the row's P&L was -0.1164 instead of the true -0.24.
+
+    `fill_info` carries the broker's fill facts (LAST_ORDER_INFO or an
+    order dict): "filled_avg_price" (single order) or
+    "filled_avg_price_total" (the weighted average of a chunked exit),
+    with "fill_price" accepted as an alias.
+
+    When there is NO order object at all (no fill facts), the decision
+    quote is used as an EXPLICIT fallback: `price` = the quote while
+    `filled_avg_price` / `fill_price` stay None, and the row is marked
+    `fill_source="quote_fallback"` so a reader can never mistake the
+    quote for a fill.
+    """
+    fill = None
+    if isinstance(fill_info, dict):
+        for key in ("filled_avg_price_total", "filled_avg_price", "fill_price"):
+            raw = fill_info.get(key)
+            try:
+                val = float(raw) if raw is not None else None
+            except (TypeError, ValueError):
+                val = None
+            if val is not None and val > 0:
+                fill = val
+                break
+    if fill is None:
+        try:
+            sig = float(signal_price) if signal_price is not None else None
+        except (TypeError, ValueError):
+            sig = None
+        return sig, None, None
+    return fill, fill, fill
+
+
+def exit_realised_pnl(fill_price, entry_price, qty, is_short=False):
+    """Realised P&L of an exit, computed from the broker's FILL price.
+
+    2026-11-23: the exit P&L was computed from the decision QUOTE, so the
+    journal row carried -0.1164 for a trade that really lost -0.24
+    ((288.02 - 288.14) * 2).  The fill price is the only price the broker
+    actually charged.
+    """
+    try:
+        px = float(fill_price)
+        entry = float(entry_price)
+        q = float(qty)
+    except (TypeError, ValueError):
+        return 0
+    if is_short:
+        return (entry - px) * q
+    return (px - entry) * q
+
+
+def build_sell_journal_row(symbol, qty, signal_price, signal, confidence, reasons,
+                           fill_info=None, order_id=None, exit_reason=None,
+                           pnl=None, timestamp=None, announced=True,
+                           analysis_price=None, late_fill=False, closed=False):
+    """Build the trade_journal.json SELL row for a filled exit.
+
+    Mirrors build_buy_journal_row():
+
+      * `price` / `filled_avg_price` / `fill_price` are the broker's FILL
+        price (see resolve_sell_fill_price);
+      * `signal_price` keeps the quote the exit was priced/decided against
+        (the code path's ref_price) so nothing is lost;
+      * `analysis_price` keeps the analysis close the exit SIGNAL was
+        computed from (the price printed on the ticker line).  The two
+        quotes are different numbers and must never be confused - on
+        2026-11-23 ABBV they were 287.43 (analysis) and 288.0818 (quote)
+        against a 288.02 fill;
+      * `order_id`, `exit_reason`, `announced` and `fill_source` describe
+        the exit the way the older SELL rows do.
+
+    `closed` stays False on purpose: learning.record_trade() marks the
+    ENTRY row closed when a SELL closes it, and
+    journal_matcher.reconciled_view() forces every exit leg closed=True in
+    the reconciled view.  Setting it here would double-count the trade in
+    the raw-journal readers (metrics.normalize_trades, evolution's journal
+    fallback), which treat every closed row as a trade.
+    """
+    price, filled_avg_price, fill_price = resolve_sell_fill_price(signal_price, fill_info)
+    row = {
+        "timestamp": timestamp or datetime.now().isoformat(),
+        "type": "SELL",
+        "symbol": symbol,
+        "qty": qty,
+        "price": price,
+        "signal_price": signal_price,
+        "filled_avg_price": filled_avg_price,
+        "fill_price": fill_price,
+        "fill_source": "broker_fill" if filled_avg_price is not None else "quote_fallback",
+        "announced": bool(announced),
+        "signal": signal,
+        "confidence": confidence,
+        "reasons": list(reasons or []),
+        "pnl": pnl,
+        "closed": bool(closed),
+    }
+    if analysis_price is not None:
+        row["analysis_price"] = analysis_price
+    if order_id:
+        row["order_id"] = order_id
+    if exit_reason:
+        row["exit_reason"] = exit_reason
+    if late_fill:
+        row["late_fill"] = True
+    return row
+
+
+def record_sell_journal_row(symbol, qty, signal_price, signal, confidence, reasons,
+                            fill_info=None, order_id=None, exit_reason=None,
+                            pnl=None, announced=True, analysis_price=None,
+                            late_fill=False, closed=False, timestamp=None):
+    """Append the SELL journal row for a filled exit and return the row.
+
+    `price` is the ACTUAL fill price (see resolve_sell_fill_price); the
+    decision quote is kept in `signal_price`.  Mirrors
+    record_buy_journal_row().
+    """
+    row = build_sell_journal_row(
+        symbol, qty, signal_price, signal, confidence, reasons,
+        fill_info=fill_info, order_id=order_id, exit_reason=exit_reason,
+        pnl=pnl, timestamp=timestamp, announced=announced,
+        analysis_price=analysis_price, late_fill=late_fill, closed=closed,
+    )
+    before = len(_journal_rows())
+    try:
+        record_trade("SELL", symbol, qty, row["price"], signal, confidence,
+                     list(reasons or []), row["pnl"])
+    except Exception as e:
+        print(f"   ⚠️ Learning record failed: {e}")
+        return None
+    rows = _journal_rows()
+    if len(rows) > before:
+        # record_trade() appended the row; enrich it with the fill fields.
+        new = rows[before]
+        new["price"] = row["price"]
+        new["signal_price"] = row["signal_price"]
+        new["filled_avg_price"] = row["filled_avg_price"]
+        new["fill_price"] = row["fill_price"]
+        new["fill_source"] = row["fill_source"]
+        new["announced"] = row["announced"]
+        new["pnl"] = row["pnl"]
+        if "analysis_price" in row:
+            new["analysis_price"] = row["analysis_price"]
+        if order_id:
+            new["order_id"] = order_id
+        if exit_reason:
+            new["exit_reason"] = exit_reason
+        if late_fill:
+            new["late_fill"] = True
+        _write_journal_rows(rows)
+        return new
+    return None
+
+
 def reconcile_pending_exits(positions=None):
     """Reconcile exit orders that an earlier cycle left live.
 
@@ -2050,6 +2247,19 @@ LAST_ORDER_INFO = {}
 _CANCELLED_PROTECTIVE_STOPS = {}
 
 
+# Aggregated fill facts of the most recent chunked EXIT order.
+#
+# place_order() keeps LAST_ORDER_INFO for the LAST chunk it placed, but an
+# exit can be split over several chunks (buying-power limited) and every
+# chunk can fill at its own price.  The journal row must describe the WHOLE
+# exit, so the chunk fills are aggregated here:
+#   filled_qty      - shares the broker actually filled
+#   filled_avg_price- the volume-weighted average fill price
+#   order_id        - the first chunk's order id (the exit's anchor)
+#   order_ids       - every chunk's order id
+LAST_EXIT_FILL_INFO = {}
+
+
 def place_order_chunked(symbol, qty, side, price, reduce_only=False, max_attempts=8,
                         exit_reason=None, exit_detail="", entry_price=0.0,
                         confidence=0, is_short=False, is_partial=False):
@@ -2072,6 +2282,13 @@ def place_order_chunked(symbol, qty, side, price, reduce_only=False, max_attempt
         return False
 
     covered = 0
+    # Aggregate the broker's fill facts across the chunks of THIS exit.
+    # The journal row must carry the weighted-average fill price of the
+    # whole exit, not just the last chunk's.
+    _fill_qty = 0.0
+    _fill_notional = 0.0
+    _order_ids = []
+    LAST_EXIT_FILL_INFO.clear()
     for _ in range(max_attempts):
         if remaining <= 0:
             break
@@ -2102,6 +2319,21 @@ def place_order_chunked(symbol, qty, side, price, reduce_only=False, max_attempt
                        rearm_on_fill=is_last_chunk):
             covered += chunk
             remaining -= chunk
+            # place_order() records what the broker filled for THIS chunk.
+            _ci = LAST_ORDER_INFO or {}
+            try:
+                _cq = float(_ci.get("filled_qty") or 0)
+            except (TypeError, ValueError):
+                _cq = 0.0
+            try:
+                _cp = float(_ci.get("filled_avg_price") or 0)
+            except (TypeError, ValueError):
+                _cp = 0.0
+            if _cq > 0 and _cp > 0:
+                _fill_qty += _cq
+                _fill_notional += _cq * _cp
+            if _ci.get("order_id"):
+                _order_ids.append(_ci["order_id"])
             time.sleep(0.5)
         else:
             _info = LAST_ORDER_INFO or {}
@@ -2126,6 +2358,15 @@ def place_order_chunked(symbol, qty, side, price, reduce_only=False, max_attempt
 
     if covered:
         print(f"   ✅ Covered {covered}/{qty} shares")
+
+    # Publish the aggregated fill facts for the journal row.
+    LAST_EXIT_FILL_INFO.clear()
+    if _fill_qty > 0 and _fill_notional > 0:
+        LAST_EXIT_FILL_INFO["filled_qty"] = _fill_qty
+        LAST_EXIT_FILL_INFO["filled_avg_price"] = _fill_notional / _fill_qty
+    if _order_ids:
+        LAST_EXIT_FILL_INFO["order_id"] = _order_ids[0]
+        LAST_EXIT_FILL_INFO["order_ids"] = list(_order_ids)
     return covered > 0
 
 
@@ -2917,7 +3158,16 @@ def do_trading_cycle():
                     # cycle and silently dropped realized P&L from learning.
                     rec_qty = close_qty
                     rec_price = ref_price
-                    rec_conf = positions.get(symbol, {}).get("confidence", 50)
+                    rec_conf = exit_row_confidence(exit_reason, analysis,
+                                                   positions.get(symbol, {}))
+                    # The quote the exit was PRICED against (the live position
+                    # price).  It is NOT the fill price - the broker charged
+                    # 288.02 on 2026-11-23 while the quote was 288.0818 - so
+                    # it is kept under `signal_price` and the fill goes into
+                    # `price`.  The analysis price (the ticker-line price the
+                    # exit signal was computed from) is kept separately.
+                    rec_signal_price = ref_price
+                    rec_analysis_price = (analysis or {}).get("price")
                     
                     # Order qty must be positive; place_order rejects qty<=0.
                     #
@@ -2953,11 +3203,34 @@ def do_trading_cycle():
                             del positions[symbol]
                             print(f"   ✅ Sold {symbol}")
                         
-                        # Record trade for learning with P&L
+                        # Record trade for learning with P&L.
+                        # The journal row must carry the REAL fill price
+                        # (what Alpaca charged), not the quote the exit was
+                        # priced against: the journal is the source of truth
+                        # for realised P&L.  On 2026-11-23 the ABBV exit was
+                        # journalled at the 288.0818 quote while the broker
+                        # filled 2 sh @ 288.02, so the row's P&L was -0.1164
+                        # instead of the true -0.24.
+                        # Resolve the exit's REAL price BEFORE the journal write
+                        # so the announcement below reports the same numbers
+                        # the journal records: what Alpaca charged, and the
+                        # P&L that actually happened.
+                        _fill = LAST_EXIT_FILL_INFO or {}
+                        _row_price, _filled_avg, _fill_p = resolve_sell_fill_price(
+                            rec_price, _fill)
+                        _row_pnl = exit_realised_pnl(_row_price, entry_price,
+                                                     rec_qty, is_short_pos)
                         try:
-                            record_trade("SELL", symbol, rec_qty, rec_price, 
-                                        exit_reason, rec_conf, 
-                                        [exit_reason], pnl)
+                            record_sell_journal_row(
+                                symbol, rec_qty, rec_signal_price,
+                                exit_reason, rec_conf, [exit_reason],
+                                fill_info=_fill,
+                                order_id=_fill.get("order_id"),
+                                exit_reason=exit_reason,
+                                pnl=_row_pnl,
+                                analysis_price=rec_analysis_price,
+                                announced=True,
+                            )
                             print(f"   📚 Learning recorded")
                         except Exception as e:
                             print(f"   ⚠️ Learning record failed: {e}")
@@ -2965,10 +3238,13 @@ def do_trading_cycle():
                         # An exit is a reportable event. The heartbeat runs
                         # with target=none (internal only), so this bot path is
                         # the only one that reliably reaches the user.
+                        # The price/P&L reported are the FILL price and the
+                        # fill-based P&L - the same values the journal row
+                        # carries - not the decision quote.
                         announce_trade(
                             f"🔴 *Exit - {symbol}*\n"
-                            f"{exit_reason} · {rec_qty} sh @ ${rec_price:.2f}\n"
-                            f"P&L: ${pnl:+.2f}"
+                            f"{exit_reason} · {rec_qty} sh @ ${_row_price:.2f}\n"
+                            f"P&L: ${_row_pnl:+.2f}"
                         )
 
         # Entry signals — log rejected BUY signals for debugging

@@ -3357,11 +3357,37 @@
       "Trend: BULL",
       "Above VWAP"
     ],
-    "pnl": 0,
-    "closed": false,
+    "pnl": -0.24,
+    "closed": true,
     "filled_avg_price": 288.14,
     "fill_price": 288.14,
     "announced": true,
-    "signal_price": 288.405
+    "signal_price": 288.405,
+    "reconciled_at": "2026-11-23T20:35:00Z",
+    "reconcile_note": "pnl reconciled to the corrected exit pnl -0.24 (was -0.1164, computed from the 288.0818 decision quote); the entry/exit P&L fingerprint must match for journal_matcher to pair them."
+  },
+  {
+    "timestamp": "2026-11-23T18:21:18.884394",
+    "type": "SELL",
+    "symbol": "ABBV",
+    "qty": 2,
+    "price": 288.02,
+    "signal": "REVERSE_SIGNAL",
+    "confidence": 65,
+    "reasons": [
+      "REVERSE_SIGNAL"
+    ],
+    "pnl": -0.24,
+    "closed": false,
+    "signal_price": 288.0818,
+    "analysis_price": 287.43,
+    "filled_avg_price": 288.02,
+    "fill_price": 288.02,
+    "fill_source": "broker_fill",
+    "order_id": "4d6a409b-f41b-42eb-9334-f4e4bb9b83b2",
+    "exit_reason": "REVERSE_SIGNAL",
+    "announced": true,
+    "reconciled_at": "2026-11-23T20:35:00Z",
+    "reconcile_note": "Reconciled to Alpaca order 4d6a409b-f41b-42eb-9334-f4e4bb9b83b2 (filled 2 @ 288.02). The row had been written at the 288.0818 decision quote with pnl -0.1164 and confidence 50; the real fill is 288.02, the true realised pnl is -0.24 ((288.02 - 288.14) * 2), and the bot logged the REVERSE_SIGNAL signal at 65% confidence."
   }
 ]
