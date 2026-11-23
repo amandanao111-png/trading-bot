@@ -374,7 +374,10 @@ The new process is healthy (`trades.log`: "🚀 Starting V9 Trading Loop",
 
 ## 8. Commit
 
-* Code + tests + this file: see §9 for the hash.
+* **Code + tests + this file: `7aeac5f` — "trading bot: route the evolution pass
+  through broker truth"** (files: `evolution.py`, `learning.py`,
+  `test_evolution_broker_truth.py`, `EVOLUTION_HANDOFF.md`).
+* This docs-only commit (recording the hash) follows it.
 * Runtime JSON artifacts (evolution.json, disabled_features.json,
   symbol_confidence.json, symbol_position.json, time_blocklist.json,
   position_state.json, auto_blacklist.json, *_journal*.json, _fills_cache.json,
