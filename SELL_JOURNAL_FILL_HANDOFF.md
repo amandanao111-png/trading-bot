@@ -90,12 +90,29 @@ corrected.
   binding gate independently).
 
 ## COMMIT
-- `f0e9a4c` — `fix: journal SELL rows at the real fill price, not the decision quote`
+- `a0ec3aa` — `fix: journal SELL rows at the real fill price, not the decision quote`
   (`auto_trade.py`, `test_sell_journal_fill.py`, `SELL_JOURNAL_FILL_HANDOFF.md`,
-  `trade_journal.json`, `learned_stats.json`)
+  `trade_journal.json`)
 
 ## RESTART PROOF
-`launchctl kickstart -k gui/$(id -u)/ai.nova.trading-bot` — see the commit
-message body for the PID/start-time/log evidence. The account was FLAT with
-ZERO open orders at restart time, so the restart could not strand a
+Pre-restart, straight from the broker: `positions: []`, `open orders: []` —
+the account was FLAT with ZERO open orders, so the restart could not strand a
 position.
+
+`launchctl kickstart -k gui/$(id -u)/ai.nova.trading-bot`:
+
+| Evidence | Before | After |
+|---|---|---|
+| PID | 50690 (started 12:49:37) | **68470 (started 20:42:37)** |
+| `auto_trade.py` mtime | 19:47:36 (uncommitted patch) | **20:41:27 (committed)** |
+| process start > code mtime | n/a | **yes** (20:42:37 > 20:41:27) |
+| `trades.err.log` md5 | d0824e9eeb499326f02f019141a719da | **unchanged** — zero stderr |
+
+New cycle in the log: `⏰ Time: 15:42 ET` / `Portfolio: $139,165.98` /
+`Positions: [] (0/15)` — the new process is live and reading the broker
+truth (the account is flat), with the normal "Danger zone" entry guard
+active at 15:42 ET.
+
+`auto_trade.py` IS on the runtime path (it is the process's own script,
+launched by `run_bot.sh` via the `ai.nova.trading-bot` LaunchAgent), so the
+restart was required for the fix to take effect.
