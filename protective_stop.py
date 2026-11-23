@@ -142,6 +142,23 @@ def stop_price_from_entry(entry_price, stop_pct=DEFAULT_STOP_LOSS_PCT):
     return round(entry_price * (1.0 - float(stop_pct)), 2)
 
 
+def _normalise_time_in_force(value, default="day"):
+    """Return a safe, lower-cased time-in-force string.
+
+    Used to PRESERVE the lifetime of a cancelled protective stop: a ``gtc``
+    stop must come back as ``gtc`` (it is the only thing that survives
+    overnight), a ``day`` stop comes back as ``day``.  Anything unknown falls
+    back to ``default`` so a malformed field can never raise here.
+    """
+    try:
+        tif = str(value or "").strip().lower()
+    except Exception:
+        tif = ""
+    if tif not in ALLOWED_TIME_IN_FORCE:
+        return default
+    return tif
+
+
 def build_stop_payload(symbol, qty, stop_price, side="sell",
                        time_in_force="day", order_type="stop",
                        position_intent="sell_to_close", reduce_only=None,
@@ -408,6 +425,12 @@ def find_protective_stops(orders, symbol=None):
     ``symbol`` (optional) restricts the result to one symbol; without it every
     protective stop in ``orders`` is returned.
 
+    The TIME IN FORCE is deliberately NOT part of the shape: a protective stop
+    is matched whether it is ``day`` or ``gtc``.  A ``gtc`` stop has no
+    same-session expiry, so it is exactly the kind of order that has to be
+    taken off the book before an exit - the exit path's cancel must reach it
+    too.
+
     Terminal orders (filled/canceled/expired/rejected) are skipped: they can
     no longer reserve shares.
     """
@@ -444,9 +467,13 @@ def cancel_protective_stops_for_symbol(symbol, client=None, live=False,
     symbol's order, or any non-protective order is never cancelled.
 
     Returns a list of result dicts (one per protective stop found), each with
-    ``symbol``, ``order_id``, ``stop_price``, ``status`` and, on failure,
-    ``error``.  A failed cancel is reported, never raised: the caller still
-    attempts the exit.
+    ``symbol``, ``order_id``, ``stop_price``, ``qty``, ``time_in_force``,
+    ``status`` and, on failure, ``error``.  A failed cancel is reported, never
+    raised: the caller still attempts the exit.
+
+    ``time_in_force`` is carried through from the cancelled order so that a
+    re-arm can bring the stop back with the SAME lifetime it had (``gtc``
+    comes back as ``gtc``, ``day`` comes back as ``day``).
     """
     symbol = str(symbol or "").strip().upper()
     if not symbol:
@@ -465,6 +492,7 @@ def cancel_protective_stops_for_symbol(symbol, client=None, live=False,
             "order_id": order_id,
             "stop_price": order.get("stop_price"),
             "qty": order.get("qty"),
+            "time_in_force": _normalise_time_in_force(order.get("time_in_force")),
             "mode": "live" if live else "dry-run",
         }
         if not live:

@@ -68,11 +68,21 @@ class FakeRequests:
 class FakeStopClient:
     """Stands in for protective_stop.AlpacaClient."""
 
-    def __init__(self, open_orders=None, fail_cancel=False):
+    def __init__(self, open_orders=None, fail_cancel=False, position=None):
         self.open_orders = open_orders or []
         self.fail_cancel = fail_cancel
+        self.position = position
         self.cancelled = []
         self.get_open_orders_calls = []
+        self.get_position_calls = []
+
+    def get_position(self, symbol):
+        self.get_position_calls.append(symbol)
+        if not self.position:
+            return None
+        if str(self.position.get("symbol", "")).upper() != str(symbol).upper():
+            return None
+        return self.position
 
     def get_open_orders(self, symbol=None):
         self.get_open_orders_calls.append(symbol)
@@ -206,9 +216,26 @@ def test_a_non_protective_sell_order_is_never_cancelled(fake_requests,
     assert stop_client.cancelled == []
 
 
-def test_a_buy_entry_does_not_cancel_any_protective_stop(fake_requests,
-                                                          stop_client):
-    """The bot's own BUY entries must never cancel a protective stop."""
+def test_a_buy_entry_clears_a_STALE_stop_when_no_position_exists(fake_requests,
+                                                                 stop_client):
+    """A resting stop for a symbol with NO position is stale: it is cleared.
+
+    (2026-11-23: the stale-stop guard on BUY entries - see
+    test_protective_stop_gtc.py for the full contract.)
+    """
+    stop_client.open_orders = [_stop()]
+
+    assert at.place_order("ABBV", 2, "buy") is True
+    assert stop_client.cancelled == ["stop-1"]
+    assert stop_client.get_open_orders_calls == ["ABBV"]
+
+
+def test_a_buy_entry_keeps_the_stop_of_an_existing_position(fake_requests,
+                                                             stop_client):
+    """A position still exists -> its stop still protects it: keep it."""
+    stop_client.position = {"symbol": "ABBV", "qty": "2",
+                             "avg_entry_price": "288.14",
+                             "current_price": "286.00"}
     stop_client.open_orders = [_stop()]
 
     assert at.place_order("ABBV", 2, "buy") is True

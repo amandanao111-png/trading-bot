@@ -2209,13 +2209,100 @@ def cancel_protective_stops_before_exit(symbol, client=None):
     return results
 
 
+def cancel_stale_protective_stop_before_buy(symbol, client=None):
+    """Clear a STALE protective stop before the bot BUYS ``symbol`` again.
+
+    Why this is needed (2026-11-23): the bot only cancels a symbol's
+    protective stop before a reduce_only SELL.  If that stop is still
+    resting when the bot later BUYS the same symbol again (a position
+    closed by another route, a stop left over from an earlier session, a
+    partially filled exit), the OLD stop - sized for a different entry - is
+    still on the book and could fire against the FRESH position.
+
+    The guard
+    ----------
+    * **NO position for the symbol** -> the resting stop protects nothing:
+      it is STALE and is cancelled before the entry;
+    * **a position EXISTS** -> the stop still protects that position, so it
+      is KEPT.  One line notes that the stop qty may under-cover the
+      combined position (it was sized for the old qty).
+
+    Only THIS symbol is ever touched - a BUY of another symbol changes
+    nothing, and a BUY, another symbol's order or a non-protective order is
+    never cancelled.
+
+    This path must never raise: every failure is logged and swallowed, and
+    the entry proceeds.
+    """
+    symbol = str(symbol or "").strip().upper()
+    if not symbol:
+        return []
+
+    try:
+        cancel_helper = globals().get("_cancel_protective_stops_for_symbol")
+        if cancel_helper is None:
+            print("   ⚠️ protective_stop helper unavailable - stale stop for "
+                  f"{symbol} NOT cleared before entry")
+            return []
+
+        if client is None:
+            client = protective_stop_client()
+        if client is None:
+            return []
+
+        # 1. Is there a position for this symbol right now?
+        try:
+            position = client.get_position(symbol)
+        except Exception as e:
+            print(f"   ⚠️ Could not read position for {symbol}: {e} - "
+                  "stale-stop check skipped")
+            return []
+
+        pos_qty = 0
+        if position:
+            try:
+                pos_qty = int(float(position.get("qty", 0) or 0))
+            except (TypeError, ValueError):
+                pos_qty = 0
+
+        if pos_qty > 0:
+            # The resting stop still protects that position -> keep it.
+            print(f"   ℹ️ {symbol} already has a position ({pos_qty} sh) - "
+                  "its protective stop is kept; its qty may under-cover the "
+                  "combined position")
+            return []
+
+        # 2. Flat -> any resting stop for this symbol is STALE.
+        results = cancel_helper(symbol, client=client, live=True)
+    except Exception as e:
+        print(f"   ⚠️ Stale-stop guard failed for {symbol}: {e} - "
+              "entry proceeds anyway")
+        return []
+
+    for rec in results or []:
+        if rec.get("status") == "failed":
+            print(f"   ⚠️ Stale protective stop cancel FAILED for {symbol} "
+                  f"(order {rec.get('order_id')}): {rec.get('error')}")
+        else:
+            print(f"   🛡️ Cancelled STALE protective stop for {symbol}: "
+                  f"order={rec.get('order_id')} "
+                  f"stop_price={rec.get('stop_price')} qty={rec.get('qty')} "
+                  "(no position - it would have fired against the new entry)")
+    if not results:
+        print(f"   ℹ️ No stale protective stop resting for {symbol} - "
+              "entry proceeds")
+    return results or []
+
+
 def _remember_cancelled_stop(symbol, record):
     """Remember the protective stop that was taken off the book.
 
     ``record`` is one entry of the list returned by
     ``cancel_protective_stops_before_exit`` (``symbol``, ``order_id``,
-    ``stop_price``, ``qty``).  The stop price is the value the re-arm has to
-    reuse - it is never recomputed.
+    ``stop_price``, ``qty``, ``time_in_force``).  The stop price is the value
+    the re-arm has to reuse - it is never recomputed.  The TIME IN FORCE is
+    remembered too, so a ``gtc`` stop comes back as ``gtc`` (it is the only
+    kind that survives overnight) and a ``day`` stop comes back as ``day``.
     """
     try:
         stop_price = float(record.get("stop_price"))
@@ -2223,11 +2310,15 @@ def _remember_cancelled_stop(symbol, record):
         return None
     if stop_price <= 0:
         return None
+    tif = str(record.get("time_in_force") or "day").strip().lower()
+    if tif not in ("day", "gtc"):
+        tif = "day"
     entry = {
         "symbol": str(symbol or "").strip().upper(),
         "order_id": record.get("order_id"),
         "stop_price": stop_price,
         "qty": record.get("qty"),
+        "time_in_force": tif,
     }
     _CANCELLED_PROTECTIVE_STOPS[entry["symbol"]] = entry
     return entry
@@ -2276,7 +2367,10 @@ def rearm_protective_stop_after_exit(symbol, reason, cancelled=None,
       residual qty only.
 
     The stop price is the one that was in force before the exit (taken from
-    the cancelled stop) - it is never recomputed from a threshold.
+    the cancelled stop) - it is never recomputed from a threshold.  The TIME
+    IN FORCE is preserved as well: a cancelled ``gtc`` stop is re-armed as
+    ``gtc`` (otherwise the overnight protection hole would reopen after the
+    first exit), a cancelled ``day`` stop is re-armed as ``day``.
 
     This path must never raise: every failure is logged and swallowed.
     """
@@ -2316,9 +2410,15 @@ def rearm_protective_stop_after_exit(symbol, reason, cancelled=None,
             return {"status": "skipped", "reason": "no residual position"}
         stop_qty = residual
 
+    # Preserve the lifetime of the stop that was cancelled.
+    time_in_force = str(record.get("time_in_force") or "day").strip().lower()
+    if time_in_force not in ("day", "gtc"):
+        time_in_force = "day"
+
     try:
         result = helper(symbol, float(record["stop_price"]), client=client,
-                        live=True, qty=stop_qty)
+                        live=True, qty=stop_qty,
+                        time_in_force=time_in_force)
     except Exception as e:
         print(f"   ⚠️ Re-arm FAILED for {symbol} at stop "
               f"{record.get('stop_price')}: {e} ({reason})")
@@ -2328,6 +2428,7 @@ def rearm_protective_stop_after_exit(symbol, reason, cancelled=None,
     if status == "placed":
         print(f"   🛡️ Re-armed protective stop for {symbol}: "
               f"qty={result.get('qty')} stop_price={result.get('stop_price')} "
+              f"time_in_force={time_in_force} "
               f"order={result.get('order_id')} ({reason})")
     elif status == "skipped":
         print(f"   ℹ️ No re-arm for {symbol}: {result.get('reason')} ({reason})")
@@ -2391,6 +2492,14 @@ def place_order(symbol, qty, side, reduce_only=False, rearm_on_fill=True):
         # Only this symbol's protective stops are cancelled; a buy, another
         # symbol's order or a non-protective order is never touched.
         cancelled_stops = cancel_protective_stops_before_exit(symbol) or []
+
+    is_entry_buy = (not reduce_only) and str(side).lower() == "buy"
+    if is_entry_buy:
+        # A resting protective stop for a symbol the bot is about to BUY
+        # again is STALE - it was sized for an older position and could fire
+        # against the fresh entry.  Clear it first, unless a position already
+        # exists (then the stop still protects it and is kept).
+        cancel_stale_protective_stop_before_buy(symbol)
 
     def _rearm(reason, require_residual):
         """Put the protective stop back - never raise, never crash the bot."""
