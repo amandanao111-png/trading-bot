@@ -125,6 +125,15 @@ def isolated(tmp_path, monkeypatch):
 
     The four tuning artifacts, the evolution log AND the raw journal are
     redirected, so the test can never write to the live tree.
+
+    The persisted blacklist is redirected too. `auto_trade.get_auto_blacklist()`
+    WRITES its result to a live path (`auto_trade.py:1156`), and
+    `evolution.live_tradable_universe()` reaches the real `auto_trade`
+    module to ask for it -- so the suite used to overwrite the LIVE
+    `auto_blacklist.json` with a SYNTHETIC-fixture list (measured:
+    `["AAPL"]`, while the broker truth is 22 names). The artifact is a
+    record of what the bot actually gates on, so leaving a fixture's value
+    in it misleads the next reader (it misled one).
     """
     paths = {
         "confidence": tmp_path / "symbol_confidence.json",
@@ -133,6 +142,7 @@ def isolated(tmp_path, monkeypatch):
         "features": tmp_path / "disabled_features.json",
         "log": tmp_path / "evolution.json",
         "journal": tmp_path / "trade_journal.json",
+        "blacklist": tmp_path / "auto_blacklist.json",
     }
     paths["journal"].write_text("[]")
     monkeypatch.setattr(evolution, "SYMBOL_CONFIDENCE_FILE", str(paths["confidence"]))
@@ -141,6 +151,26 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(evolution, "DISABLED_FEATURES_FILE", str(paths["features"]))
     monkeypatch.setattr(evolution, "EVOLUTION_LOG", str(paths["log"]))
     monkeypatch.setattr(learning, "JOURNAL_FILE", str(paths["journal"]))
+
+    # Redirect the persisted blacklist WITHOUT changing the import timing of
+    # `auto_trade`: the module must still be imported lazily, inside the test
+    # body, AFTER the test patches `learning.broker_symbol_stats` -- that
+    # patch is what makes the module bind the fixture's broker view instead
+    # of the real one. Importing it here would silently swap the broker
+    # fixture for the live book and change what these tests assert.
+    real_module = evolution._auto_trade_module
+
+    def redirected_module():
+        mod = real_module()
+        if mod is None:
+            return None
+        try:
+            monkeypatch.setattr(mod, "AUTO_BLACKLIST_FILE", str(paths["blacklist"]))
+        except (AttributeError, TypeError):
+            pass
+        return mod
+
+    monkeypatch.setattr(evolution, "_auto_trade_module", redirected_module)
     return paths
 
 

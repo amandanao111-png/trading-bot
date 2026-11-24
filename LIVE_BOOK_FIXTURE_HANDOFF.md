@@ -157,12 +157,22 @@ during the day.
    unit test) keeps the `ABBV` symbol in its name although its rows are
    synthetic. Harmless, out of scope, left alone.
 3. **The ledger artifact's own freshness is not asserted.** The artifact
-   (`broker_fills.json`) is refreshed by `broker_ledger.py`, which no
-   launchd job runs — it was last written manually at 21:00 today. The two
+   (`broker_fills.json`) is refreshed by `broker_ledger.py`, and the two
    evolution tests now compare at the artifact's horizon, so they stay
-   correct, but nothing in the suite *fails* when the artifact falls behind
-   the broker. Asserting that would need a runtime decision (who refreshes
-   the artifact, and how often) — **reported, not changed**.
+   correct — but nothing in the suite *fails* when the artifact falls behind
+   the broker. Asserting that would need a runtime decision (how stale is too
+   stale) — **reported, not changed**.
+
+   *Correction (parent, 2026-11-23 21:45Z).* An earlier draft of this
+   handoff said "no launchd job runs it — it was last written manually at
+   21:00". **That was wrong.** The artifact is refreshed by an **openclaw cron
+   job**, not by hand and not by launchd: `broker-ledger-refresh`
+   (`4f44ebdf-2707-4fac-9ec3-1b62c594f6d0`), schedule `0,30 8,14-21 * * 1-5`
+   Europe/London, payload `sh -lc 'cd …/trading_bot && venv/bin/python3
+   broker_ledger.py'`, `lastStatus: ok`. Its 21:30 tick is what wrote
+   `broker_fills.json` / `broker_trades.json` / `broker_ledger_last.json` at
+   **21:30:06Z** today. So there is no un-refreshed artifact to worry about;
+   the only real gap is that the suite does not *assert* the artifact's age.
 4. **The journal still covers only part of the broker's history** (215 rows vs
    1,881 fills; realised pnl -$6,563.59 vs the broker's +$39,175.53). That
    gap is the journal's *coverage*, it is disclosed by the pnl-gap assertion,
