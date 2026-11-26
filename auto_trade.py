@@ -47,6 +47,23 @@ except Exception:  # pragma: no cover
     event_guard_state = None
     entry_size_multiplier = None
 
+# Exchange calendar — the real US equity session open/close for a given
+# date.  The danger-zone / kill-zone windows used to be computed from a
+# HARDCODED 9:30-16:00 ET, which is wrong on half days (Fri 2026-11-27
+# closes at 13:00 ET) and on holidays (Thu 2026-11-26 does not trade at
+# all).  market_calendar resolves the real session from Alpaca's calendar
+# API with a static holiday table as the offline fallback.
+# The import is wrapped: a missing/broken calendar module must degrade to
+# the old hardcoded 9:30-16:00 behaviour, never take the trading loop down.
+try:
+    from market_calendar import (
+        resolve_session as _resolve_market_session,
+        minutes_to_hhmm as _minutes_to_hhmm,
+    )
+except Exception:  # pragma: no cover
+    _resolve_market_session = None
+    _minutes_to_hhmm = None
+
 # Volume gate — same-time-of-day baseline (2026-11-17).
 # Imports are wrapped: a volume gate that cannot load must degrade to a
 # NEUTRAL ratio of 1.0 (never 0), never take the trading loop down.
@@ -275,6 +292,10 @@ MAX_ENTRY_ATR_PCT = 4.0     # Skip entries when ATR > 4% of price
 EXTENDED_DANGER_ZONE = True
 OPEN_DANGER_MINUTES = 60    # Skip entries first 60 min (was 30)
 CLOSE_DANGER_MINUTES = 30   # Skip entries last 30 min
+# Kill zone = the last KILL_ZONE_MINUTES of the SESSION (not of the clock
+# day).  Anchored to the session close so it still fires on a half day
+# (Fri 2026-11-27 closes at 13:00 ET -> kill zone 11:00-13:00 ET).
+KILL_ZONE_MINUTES = 120     # 2h -> 14:00-16:00 on a normal 9:30-16:00 day
 
 # === NEW: SECTOR COOLDOWN ===
 SECTOR_COOLDOWN_HOURS = 24     # Wait 24h after STOP_LOSS in sector
@@ -503,6 +524,23 @@ def _alpaca_market_is_open(max_age=60.0):
     return result
 
 
+def _resolve_session_bounds(now_est):
+    """Resolve today's REAL US equity session, in minutes from midnight ET.
+
+    Returns (open_min, close_min, is_closed, source).  Never raises: a
+    missing/broken market_calendar module or an unexpected payload falls
+    back to the historical hardcoded 09:30-16:00 ET session.
+    """
+    if _resolve_market_session is None:
+        return 9 * 60 + 30, 16 * 60, False, "fallback"
+    try:
+        session = _resolve_market_session(now_est.date())
+        return (int(session.open_min), int(session.close_min),
+                bool(session.is_closed), str(session.source))
+    except Exception:
+        return 9 * 60 + 30, 16 * 60, False, "fallback"
+
+
 def get_current_time_info():
     """Get current time in US Eastern for market hours"""
     try:
@@ -516,15 +554,24 @@ def get_current_time_info():
             "is_kill_zone": True,
             "entries_allowed": False,
             "clock_source": "unavailable",
+            "session_open": "??:??",
+            "session_close": "??:??",
+            "session_closed": False,
+            "session_source": "unavailable",
             "time_str": "unknown ET",
         }
 
     hour = now_est.hour
     minute = now_est.minute
 
-    # Market hours: 9:30 - 16:00 EST
-    market_open = 9 * 60 + 30  # 9:30 AM
-    market_close = 16 * 60     # 4:00 PM
+    # Market hours come from the EXCHANGE CALENDAR, not from a hardcoded
+    # 9:30-16:00 EST.  On a half day (Fri 2026-11-27 closes at 13:00 ET)
+    # the hardcoded close put every close window AFTER the market had shut,
+    # and on a holiday there is no session at all.  market_calendar.py
+    # resolves the real session from Alpaca's calendar API, with a static
+    # holiday table as the offline fallback.
+    market_open, market_close, session_closed, session_source = \
+        _resolve_session_bounds(now_est)
     current_minutes = hour * 60 + minute
 
     # Market open must come from Alpaca's clock, not from clock-time alone.
@@ -534,26 +581,56 @@ def get_current_time_info():
     # Alpaca's /v2/clock is authoritative: weekends AND market holidays.
     is_market_open, clock_source = _alpaca_market_state()
 
+    # A calendar-confirmed CLOSED day (a market holiday, e.g. Thanksgiving
+    # 2026-11-26) is authoritative even when the clock API is unreachable:
+    # the local weekday fallback would otherwise report "open" on a holiday
+    # and the bot would try to trade a market that never opened.
+    if session_closed:
+        is_market_open = False
+
     # === IMPROVEMENT 7: Extended danger zone (60 min open, 30 min close) ===
+    # Both windows are anchored to the REAL session:
+    #   open  window = first OPEN_DANGER_MINUTES of the session
+    #   close window = last  CLOSE_DANGER_MINUTES of the session
+    # so on a 13:00 ET close (2026-11-27) the close window is 12:30-13:00 ET
+    # instead of a hardcoded 15:30-16:00 ET that could never fire.
+    # On a CLOSED day there is no session, so there are no windows at all.
     is_danger_zone = False
-    open_skip = OPEN_DANGER_MINUTES if EXTENDED_DANGER_ZONE else 30
-    close_skip = CLOSE_DANGER_MINUTES if EXTENDED_DANGER_ZONE else 30
-    if AVOID_OPEN_30MIN and current_minutes < market_open + open_skip:
-        is_danger_zone = True
-    if AVOID_CLOSE_30MIN and current_minutes > market_close - close_skip:
-        is_danger_zone = True
+    is_kill_zone = False
+    if not session_closed:
+        open_skip = OPEN_DANGER_MINUTES if EXTENDED_DANGER_ZONE else 30
+        close_skip = CLOSE_DANGER_MINUTES if EXTENDED_DANGER_ZONE else 30
+        if AVOID_OPEN_30MIN and current_minutes < market_open + open_skip:
+            is_danger_zone = True
+        if AVOID_CLOSE_30MIN and current_minutes >= market_close - close_skip:
+            is_danger_zone = True
+
+        # Kill zone = the last KILL_ZONE_MINUTES of the SESSION, clamped to
+        # the session length so it can never be empty.  On a normal day that
+        # is 14:00-16:00 ET (unchanged); on a 13:00 ET half day it is
+        # 11:00-13:00 ET, so the BUY prohibition actually fires.
+        session_length = max(market_close - market_open, 0)
+        kill_length = min(KILL_ZONE_MINUTES, session_length)
+        kill_start = market_close - kill_length
+        is_kill_zone = kill_start <= current_minutes <= market_close
 
     return {
         "est_hour": hour,
         "est_minute": minute,
         "is_market_open": is_market_open,
         "is_danger_zone": is_danger_zone,
-        "is_kill_zone": 14 <= hour <= 16,  # 14:00-16:00 EST - BUY entries prohibited
+        "is_kill_zone": is_kill_zone,  # last KILL_ZONE_MINUTES of the session
         # If the authoritative Alpaca clock is unavailable, protective exits
         # may still be evaluated on a normal weekday, but new entries must be
         # blocked so a holiday/network problem can never trigger a BUY.
         "entries_allowed": bool(is_market_open and clock_source == "alpaca"),
         "clock_source": clock_source,
+        "session_open": (_minutes_to_hhmm(market_open)
+                         if _minutes_to_hhmm else "??:??"),
+        "session_close": (_minutes_to_hhmm(market_close)
+                          if _minutes_to_hhmm else "??:??"),
+        "session_closed": session_closed,
+        "session_source": session_source,
         "time_str": now_est.strftime("%H:%M ET")
     }
 
@@ -2868,6 +2945,9 @@ def run_trading():
         if time_info['is_market_open']:
             print(f"\n{'='*60}")
             print(f"🔄 Cycle at {time_info['time_str']} - Market OPEN")
+            print(f"   Session: {time_info.get('session_open', '??')}-"
+                  f"{time_info.get('session_close', '??')} ET "
+                  f"(source: {time_info.get('session_source', '?')})")
             print(f"{'='*60}")
             try:
                 do_trading_cycle()
@@ -2879,6 +2959,12 @@ def run_trading():
                 traceback.print_exc()
         else:
             print(f"\n⏰ {time_info['time_str']} - Market CLOSED")
+            if time_info.get('session_closed'):
+                print("   Session: CLOSED (market holiday - no session today)")
+            else:
+                print(f"   Session: {time_info.get('session_open', '??')}-"
+                      f"{time_info.get('session_close', '??')} ET "
+                      f"(source: {time_info.get('session_source', '?')})")
             print("   Sleeping until next market open check...")
 
             # === EVOLUTION: Daily self-improvement pass ===
@@ -3322,9 +3408,11 @@ def do_trading_cycle():
                 print(f"   → Skipped: {symbol} in blacklist")
                 continue
             
-            # NEW: Kill zone check (14:00-16:00 EST - high volatility, bad BUY entries)
+            # NEW: Kill zone check (last 2h of the session - high volatility,
+            # bad BUY entries).  Session-relative, so it fires on a half day
+            # (2026-11-27 -> 11:00-13:00 ET) as well as a normal day.
             if time_info.get('is_kill_zone', False):
-                print(f"   → Skipped: kill zone (14-16h EST)")
+                print(f"   → Skipped: kill zone (last {time_info.get('session_close', '?')} ET of session)")
                 continue
 
             # === EVENT GUARD (CPI/PPI/FOMC) ===

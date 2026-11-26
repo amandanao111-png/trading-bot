@@ -415,3 +415,109 @@ The new process is healthy (`trades.log`: "🚀 Starting V9 Trading Loop",
 4. The broker's own `entry_timestamp`/`exit_timestamp` are now exposed by
    `learning._broker_trades()`. They are used only by the hold-time analysis
    (report only — nothing downstream consumes it).
+
+---
+
+## 10. Exchange-calendar-aware session hours (2026-11-26)
+
+### 10.1 What was wrong
+
+`get_current_time_info()` computed every intraday risk gate from a
+**hardcoded** `market_open = 9:30`, `market_close = 16:00` ET:
+
+* **close danger zone** = `current_minutes > market_close - 30`
+* **kill zone** = `14 <= hour <= 16` (a literal clock-hour test, not a
+  session-relative one)
+
+On a **half day** (Fri 2026-11-27 closes at **13:00 ET**) both windows are
+wrong: the close danger window sat at 15:30-16:00 ET — *after* the market
+had already shut — and the kill zone (14:00-16:00) could never fire at all
+because the session ended at 13:00. The bot would have treated 12:00-13:00
+ET, exactly the hour a half-day gap hits, as an ordinary trading hour.
+
+On a **holiday** (Thu 2026-11-26 Thanksgiving) there is no session at all,
+yet the windows were computed as if there were.
+
+### 10.2 What changed
+
+**New file `market_calendar.py`** — resolves the real session open/close
+(minutes from midnight ET) for a date. Resolution order:
+
+1. **PRIMARY** — Alpaca calendar API
+   `GET https://paper-api.alpaca.markets/v2/calendar?start=…&end=…`
+   (plain `urllib`, `APCA-API-KEY-ID` / `APCA-API-SECRET-KEY` headers from
+   `trading_bot/.env`; no new dependency). Alpaca **omits closed days**, so
+   a date missing from a window that contains later trading days is closed.
+2. **FALLBACK 1** — static table of US holidays / early closes
+   (`STATIC_HOLIDAYS`, `STATIC_EARLY_CLOSES`), sourced from Alpaca's own
+   calendar for 2025-2029. Weekends are closed on this path too, so the
+   offline answer always agrees with the API answer.
+3. **FALLBACK 2** — plain 09:30-16:00 (today's behaviour).
+
+The answer is cached per calendar day. A *confirmed* answer is cached for
+the whole day; an *unconfirmed* one is retried every 15 min so a transient
+network failure at 09:00 cannot pin the wrong session for the rest of the
+day. **Nothing in the module raises into the trading path** — a network
+error, an HTTP 5xx, a non-JSON body, a missing credential or a garbage
+payload all degrade to the next fallback.
+
+**`auto_trade.py`** — `get_current_time_info()` now takes its session
+bounds from the calendar instead of the literals:
+
+* open danger zone = first `OPEN_DANGER_MINUTES` (60) of the **session**
+* close danger zone = last `CLOSE_DANGER_MINUTES` (30) of the **session**
+  → 12:30-13:00 ET on the 13:00 close (was a dead 15:30-16:00 window)
+* `is_kill_zone` = the last `KILL_ZONE_MINUTES` (120, new constant) of the
+  **session**, clamped to the session length so it is never empty:
+  14:00-16:00 ET on a normal day (unchanged), **11:00-13:00 ET on
+  2026-11-27** — it now actually fires
+* a **closed day** (holiday) produces **no open/close windows at all** and
+  forces `is_market_open = False`, so the existing "market closed —
+  skipping" branch fires even if Alpaca's clock API is unreachable (the
+  local weekday fallback would otherwise call Thanksgiving "open")
+
+New read-only keys in the returned dict: `session_open`, `session_close`,
+`session_closed`, `session_source`. Nothing else was touched.
+
+### 10.3 A correction to the brief
+
+The brief's suggested static fallback table listed **2026-07-02 = 13:00
+close**, **2026-09-07 = 13:00 close** and **2026-12-31 = 13:00 close**.
+Alpaca's live calendar (verified per-date, 2026-11-26) says otherwise:
+
+| date | brief said | exchange calendar says |
+|---|---|---|
+| 2026-07-02 | 13:00 close | **full day 09:30-16:00** (Independence Day falls on Sat 2026-07-04, so the holiday is observed Fri **2026-07-03**, fully CLOSED) |
+| 2026-09-07 | 13:00 close | **CLOSED** (Labor Day — a full holiday, not an early close) |
+| 2026-12-31 | 13:00 close | **full day 09:30-16:00** (the 1pm New Year's Eve close only applies when Dec 31 is a Friday; 2026-12-31 is a Thursday) |
+
+The static table was therefore built from Alpaca's authoritative calendar
+(2025-2029) rather than from the brief's list, so the offline fallback
+agrees with the primary source. Encoding the brief's three wrong entries
+would have made the bot stop trading 2.5h early on 2026-07-02 and
+2026-12-31, and treat the Labor Day closure as a half day.
+
+### 10.4 Tests
+
+New `test_market_calendar.py` — **25 tests, fully offline** (every fetch
+stubbed; no network dependency): normal day → 09:30-16:00; half day
+2026-11-27 → 13:00 close; 2026-11-26 Thanksgiving → closed/no session;
+network error → static table; unknown date → plain 09:30-16:00; malformed
+/ non-list / non-JSON / HTTP-503 payloads → no exception; kill zone fires
+on a half day; close danger zone lands on 12:30-13:00 on the real close;
+and the offline path is asserted to agree with the API path on every
+interesting date (holiday, half day, weekend, early close, Christmas).
+
+Full suite: **325 passed + 7 subtests** (was 300 + 7). `auto_blacklist.json`
+md5 `564e76640265673fbc42b609ebd09332` before and after the suite —
+**identical** (commit `a562396`'s guarantee kept).
+
+### 10.5 NOT done / left to the owner
+
+* The bot was **not** restarted and launchd was **not** touched — the
+  parent restarts it after review.
+* The feature-gate restore (`disabled_features.json`, §5.4) is **not** part
+  of this change and was left exactly as it was.
+* No runtime artifact (`auto_blacklist.json`, `evolution.json`,
+  `time_blocklist.json`, `trade_journal.json`, `disabled_features.json`,
+  …) was modified by this change.
