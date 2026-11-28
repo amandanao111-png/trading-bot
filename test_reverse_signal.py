@@ -32,7 +32,9 @@ import ast
 import os
 import re
 import sys
+import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 HERE = Path(__file__).parent
@@ -55,9 +57,19 @@ def load_pure(path):
     for node in tree.body:
         if isinstance(node, ast.FunctionDef):
             keep.append(node)
-        elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant):
+        elif isinstance(node, ast.Assign):
+            # Keep the plain constant/literal assignments the pure code needs
+            # (BAR_SECONDS, STALE_BAR_*, ...).  Anything that needs a live
+            # value (a call, a name) is skipped, exactly as before.
+            try:
+                ast.literal_eval(node.value)
+            except (ValueError, SyntaxError, TypeError):
+                continue
             keep.append(node)
-    ns = {"__name__": "auto_trade_pure"}
+    # The namespace mirrors the module-level imports auto_trade.py makes, so
+    # the pure code can reach os / time / datetime the way it does live.
+    ns = {"__name__": "auto_trade_pure", "time": time, "os": os,
+          "datetime": datetime, "timezone": timezone, "timedelta": timedelta}
     exec(compile(ast.Module(body=keep, type_ignores=[]), str(path), "exec"), ns)
     return ns
 
@@ -82,14 +94,24 @@ class _Indicators:
 
 
 class _Bars:
-    """Stub get_bars(): returns a close series or None (bars unavailable)."""
+    """Stub get_bars(): returns a close series or None (bars unavailable).
+
+    2026-11-28: the stub also carries the newest bar's timestamp.  The exit
+    path now prices itself from the broker's live quote when the series is
+    STALE, so a stub without a timestamp would be treated as a frozen series
+    and the indicator exits (RSI/MACD) would never fire.
+    """
     close = None
 
     @staticmethod
     def get_bars(symbol, timeframe="5Min", limit=100):
         if _Bars.close is None:
             return None
-        return {"close": list(_Bars.close)}
+        return {"close": list(_Bars.close),
+                "timeframe": timeframe,
+                "last_bar_ts": time.time(),
+                "last_bar_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                              time.gmtime())}
 
 
 PURE = load_pure(AUTO_TRADE)

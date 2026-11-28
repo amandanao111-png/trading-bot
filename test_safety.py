@@ -6,6 +6,7 @@ No network calls and no order placement: every external action is stubbed.
 import os
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -75,7 +76,12 @@ class TestMeanReversionRunsOnce(unittest.TestCase):
         account = {"buying_power": 100000.0}
         time_info = {"entries_allowed": True, "is_danger_zone": False,
                      "is_kill_zone": False}
-        with mock.patch.object(at, "get_bars", return_value={"close": [100.0]}):
+        # 2026-11-28: the mocked series carries the newest bar's timestamp.
+        # The mean-reversion fill-price window is refused when the series is
+        # stale, and a series with no timestamp cannot be trusted.
+        fresh_bars = {"close": [100.0], "timeframe": "5Min",
+                      "last_bar_ts": time.time()}
+        with mock.patch.object(at, "get_bars", return_value=fresh_bars):
             with mock.patch.object(at, "place_order", return_value=True) as place:
                 with mock.patch.object(at, "announce_trade") as announce:
                     at.execute_mean_reversion_entries(

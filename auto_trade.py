@@ -895,6 +895,18 @@ def execute_mean_reversion_entries(mr_signals, positions, account, portfolio,
         data = get_bars(symbol, timeframe="5Min", limit=10)
         if not data:
             continue
+
+        # === STALE-BAR GUARD (2026-11-28) ===
+        # This window is the ENTRY FILL PRICE — the price the quantity is
+        # computed from and the price the order is priced against.  It must
+        # be the newest 5-minute bars (it used to be the FIRST 10 bars of the
+        # session, i.e. a 15-hour-old price) and it must not be stale.
+        _stale, _age = bars_are_stale(data, data.get("timeframe", "5Min"))
+        if _stale:
+            _age_txt = f" ({_age/60:.0f} min old)" if _age is not None else ""
+            print(f"   → {symbol} MR: skipped - stale fill-price window{_age_txt}")
+            continue
+
         price = data["close"][-1]
         available_bp = float(account.get("buying_power", portfolio * 0.5))
         qty = int((available_bp * 0.03) / price)
@@ -927,7 +939,17 @@ def check_mean_reversion_signal(symbol):
     data = get_bars(symbol, timeframe="1Hour", limit=100)
     if not data:
         return None, 0
-    
+
+    # === STALE-BAR GUARD (2026-11-28) ===
+    # A mean-reversion signal computed on a frozen hourly series is not a
+    # signal.  The series is now anchored (the newest 100 hourly bars), but
+    # it can still go stale if the feed dies — then no signal is produced.
+    _stale, _age = bars_are_stale(data, data.get("timeframe", "1Hour"))
+    if _stale:
+        _age_txt = f" ({_age/60:.0f} min old)" if _age is not None else ""
+        print(f"   📉 {symbol}: MR signal skipped - stale 1-hour series{_age_txt}")
+        return None, 0
+
     close = np.array(data['close'])
     high = np.array(data['high'])
     low = np.array(data['low'])
@@ -952,37 +974,275 @@ def check_mean_reversion_signal(symbol):
     return None, 0
 
 
-def get_bars(symbol, timeframe="5Min", limit=100):
-    """Get stock bars — with data quality validation (Tier 1.1 idle-bug fix)."""
-    url = f"{DATA_URL}/v2/stocks/{symbol}/bars"
-    params = {"timeframe": timeframe, "limit": limit}
+# ============================================================================
+# BAR WINDOW ANCHORING + STALE-BAR GUARD (2026-11-28)
+# ============================================================================
+#
+# DEFECT (proven against the Alpaca API on 2026-11-28): get_bars() asked
+#   GET /v2/stocks/{symbol}/bars?timeframe=5Min&limit=100
+# with NO start/end.  Alpaca applies `limit` from the START of the range, so
+# once a session held more than 100 five-minute bars the response was capped
+# at the FIRST 100 bars of the day and the newest bars were never returned:
+# SPY's price froze on the 12:15 bar from ~12:20 ET to the close (709.33 vs a
+# 716.70 close = 1.0% wrong), and every indicator derived from that series
+# froze with it (RSI/Stoch identical for 7 consecutive cycles).  Both ENTRIES
+# and EXITS consume that price, so a protective stop could not trigger on a
+# position that had already moved through it.
+#
+# The same defect starved the other timeframes: the unanchored range is the
+# CURRENT trading day, so the 1-hour series never held 30 bars (mean
+# reversion was dead) and the daily series never held 30 bars (the market
+# regime was permanently SIDEWAYS).
+#
+# THE FIX
+#   1. Every bar request is anchored in time — an explicit start/end window
+#      that ends just before "now" — and the NEWEST `limit` bars are taken
+#      from that window locally.  `limit` is never relied on alone again.
+#   2. A series whose newest bar is older than the stale threshold is marked
+#      stale.  Stale data may never open a NEW position.  It may never block
+#      a protective exit either: a held position must always be able to
+#      leave, and the price-based exits fall back to the broker's live
+#      position quote when the series is stale.
+#
+# The free SIP plan refuses any `end` timestamp younger than 15 minutes
+# ("subscription does not permit querying recent SIP data"), so the window
+# ends at now - 15 min and the feed is 15 minutes delayed.  The newest bar is
+# therefore normally 15-20 minutes old, which is why the stale threshold
+# carries the same allowance: a bare "2 bar intervals" rule would fire on
+# EVERY cycle of a delayed feed and silently disable the bot.
+
+# Bar length per timeframe (seconds).
+BAR_SECONDS = {"1Min": 60, "5Min": 300, "15Min": 900, "1Hour": 3600, "1Day": 86400}
+
+# Calendar window that comfortably holds the newest `limit` bars of each
+# timeframe, plus the API `limit` that can never truncate the newest bar out
+# of that window.  The API truncates from the START of the range, so the API
+# limit must be at least the number of bars the window can hold; the newest
+# `limit` bars are then taken from the response locally.
+BAR_WINDOW = {
+    "1Min":   (259200, 10000),    # 3 days
+    "5Min":   (172800, 1000),     # 2 days
+    "15Min":  (259200, 1000),     # 3 days
+    "1Hour":  (691200, 500),      # 8 days
+    "1Day":   (7776000, 200),     # 90 days
+}
+BAR_WINDOW_DEFAULT = (172800, 1000)
+
+# How far before "now" an anchored window may end.  15 min is the free SIP
+# plan's data delay; a refusal is retried with a wider margin.
+BAR_FETCH_END_MARGIN_SECONDS = 900
+
+# Stale threshold: the newest bar must be younger than
+#   STALE_BAR_INTERVALS * bar_length + STALE_BAR_DELAY_ALLOWANCE_SECONDS
+# The allowance covers the delayed feed (15-20 min).  The daily series gets
+# a weekend/holiday tolerance instead.
+STALE_BAR_INTERVALS = 2.0
+STALE_BAR_DELAY_ALLOWANCE_SECONDS = 1200
+STALE_BAR_DAILY_ALLOWANCE_SECONDS = 259200
+
+
+def _env_number(name, default, cast=float):
+    """Read a numeric override from the environment, failing closed to `default`.
+
+    The overrides are read at CALL time (not at import time) so the pure-code
+    test loader can still evaluate this module's constants.
+    """
     try:
-        r = requests.get(url, headers=HEADERS, params=params, timeout=15)
-        if r.status_code != 200:
-            print(f"   ⚠️ get_bars({symbol}) HTTP {r.status_code}")
+        raw = os.environ.get(name)
+        if raw is None or str(raw).strip() == "":
+            return default
+        return cast(raw)
+    except Exception:
+        return default
+
+
+def _fetch_margins():
+    """The `end` margins to try, widest last (the plan refuses a recent one)."""
+    try:
+        base = int(_env_number("BAR_FETCH_END_MARGIN_SECONDS",
+                               BAR_FETCH_END_MARGIN_SECONDS))
+    except Exception:
+        base = BAR_FETCH_END_MARGIN_SECONDS
+    return tuple(sorted({base, 900, 1800, 3600}))
+
+
+def bar_window(timeframe):
+    """(window_seconds, api_limit) for an anchored request of ``timeframe``."""
+    return BAR_WINDOW.get(timeframe, BAR_WINDOW_DEFAULT)
+
+
+def stale_threshold_seconds(timeframe):
+    """Maximum age (seconds) of the newest bar before the series is stale."""
+    intervals = _env_number("STALE_BAR_INTERVALS", STALE_BAR_INTERVALS)
+    allowance = _env_number("STALE_BAR_DELAY_ALLOWANCE_SECONDS",
+                             STALE_BAR_DELAY_ALLOWANCE_SECONDS)
+    if timeframe == "1Day":
+        return int(intervals * BAR_SECONDS["1Day"]) + STALE_BAR_DAILY_ALLOWANCE_SECONDS
+    return int(intervals * BAR_SECONDS.get(timeframe, 300)) + int(allowance)
+
+
+def bars_age_seconds(data):
+    """Age in seconds of the newest bar of a get_bars() result (None if unknown)."""
+    ts = (data or {}).get("last_bar_ts")
+    if ts is None:
+        return None
+    try:
+        return max(0.0, time.time() - float(ts))
+    except (TypeError, ValueError):
+        return None
+
+
+def bars_are_stale(data, timeframe=None):
+    """(stale, age_seconds) for a get_bars() result.
+
+    A series with no timestamp cannot be trusted: it is treated as stale.
+    """
+    age = bars_age_seconds(data)
+    if age is None:
+        return True, None
+    tf = timeframe or (data or {}).get("timeframe") or "5Min"
+    return age > stale_threshold_seconds(tf), age
+
+
+def stale_entry_block(analysis):
+    """(blocked, reason) for the stale-bar ENTRY guard.
+
+    A stale series may never open a NEW position.  It must never block a
+    protective exit, so this guard is only ever consulted on the entry path.
+    """
+    if not analysis or not analysis.get("stale"):
+        return False, None
+    age = analysis.get("stale_age_seconds")
+    age_txt = f"{age/60:.0f} min" if age is not None else "?"
+    return True, (f"stale market data (newest bar "
+                  f"{analysis.get('last_bar_utc', '?')}, {age_txt} old)")
+
+
+def _iso_utc(dt):
+    """ISO-8601 UTC timestamp string for the Alpaca bars API."""
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _fetch_bars_once(symbol, timeframe, window_seconds, api_limit, margin):
+    """One anchored GET. Returns (bars, http_status)."""
+    end = datetime.now(timezone.utc) - timedelta(seconds=margin)
+    start = end - timedelta(seconds=window_seconds)
+    url = f"{DATA_URL}/v2/stocks/{symbol}/bars"
+    params = {
+        "timeframe": timeframe,
+        "start": _iso_utc(start),
+        "end": _iso_utc(end),
+        "limit": api_limit,
+    }
+    r = requests.get(url, headers=HEADERS, params=params, timeout=15)
+    if r.status_code != 200:
+        return [], r.status_code
+    payload = r.json()
+    # Alpaca returns {"bars": null} for symbols with no recent data (e.g. delisted,
+    # halted, or no trades today). Guard against len(None) crash.
+    bars = payload.get("bars") if isinstance(payload, dict) else None
+    return list(bars or []), r.status_code
+
+
+def _fetch_bars_anchored(symbol, timeframe, window_seconds, api_limit):
+    """Anchored GET, retrying a "recent SIP data" refusal with a wider margin."""
+    last_status = None
+    for margin in _fetch_margins():
+        try:
+            bars, status = _fetch_bars_once(symbol, timeframe, window_seconds,
+                                            api_limit, margin)
+        except Exception as e:
+            print(f"   ⚠️ get_bars({symbol}) error: {e}")
+            return [], None
+        if status == 200:
+            return bars, status
+        last_status = status
+        if status != 403:
+            break
+    return [], last_status
+
+
+def get_bars(symbol, timeframe="5Min", limit=100):
+    """Get stock bars — ANCHORED in time, with data quality validation.
+
+    2026-11-28: the request used to be ``?timeframe=5Min&limit=100`` with no
+    start/end.  Alpaca applies ``limit`` from the START of the range, so the
+    response held the OLDEST bars of the range and never the newest: from
+    ~12:20 ET every session the bot decided on a FROZEN price (SPY 709.33
+    against a 716.70 close).  The request is now anchored — the window ends
+    just before "now" (the free SIP plan refuses an ``end`` younger than 15
+    min) — and the newest ``limit`` bars are taken from that window locally.
+
+    Returns None when there is no usable series.  Otherwise the dict also
+    carries ``timestamps``, ``last_bar_ts`` (epoch seconds of the NEWEST bar)
+    and ``timeframe``, so a caller can tell a fresh series from a stale one.
+    """
+    window_seconds, api_limit = bar_window(timeframe)
+    window_scale = 1.0
+    bars = []
+    status = None
+    for _attempt in range(3):
+        bars, status = _fetch_bars_anchored(symbol, timeframe,
+                                             window_seconds * window_scale,
+                                             api_limit)
+        if status != 200:
+            if status:
+                print(f"   ⚠️ get_bars({symbol}) HTTP {status}")
             return None
-        data = r.json()
-        # Alpaca returns {"bars": null} for symbols with no recent data (e.g. delisted,
-        # halted, or no trades today). Guard against len(None) crash.
-        bars = data.get("bars") if isinstance(data, dict) else None
-        if bars and len(bars) > 0:
-            close, high, low, volume = [], [], [], []
-            for b in data["bars"]:
-                c, h, l, v = b.get("c"), b.get("h"), b.get("l"), b.get("v")
-                if c is None or h is None or l is None or v is None:
-                    continue
-                if c <= 0 or h <= 0 or l <= 0 or v < 0:
-                    continue
-                close.append(float(c))
-                high.append(float(h))
-                low.append(float(l))
-                volume.append(float(v))
-            if len(close) < 30:
-                return None
-            return {'close': close, 'high': high, 'low': low, 'volume': volume}
-    except Exception as e:
-        print(f"   ⚠️ get_bars({symbol}) error: {e}")
-    return None
+        if len(bars) < api_limit:
+            break
+        # The window held more bars than the API limit: Alpaca truncates from
+        # the START of the range, so the newest bars were cut off.  Narrow the
+        # window and try again rather than hand back a frozen series.
+        window_scale *= 0.5
+    else:
+        print(f"   ⚠️ get_bars({symbol}) window still truncated - "
+              f"the newest bars may be missing")
+
+    if not bars:
+        return None
+
+    close, high, low, volume, stamps, epochs = [], [], [], [], [], []
+    # The NEWEST `limit` bars — this is the slice the API's own `limit` used
+    # to get wrong.
+    wanted = bars[-limit:] if (limit and limit > 0) else bars
+    for b in wanted:
+        c, h, l, v = b.get("c"), b.get("h"), b.get("l"), b.get("v")
+        if c is None or h is None or l is None or v is None:
+            continue
+        if c <= 0 or h <= 0 or l <= 0 or v < 0:
+            continue
+        close.append(float(c))
+        high.append(float(h))
+        low.append(float(l))
+        volume.append(float(v))
+        stamp = b.get("t")
+        epoch = None
+        if stamp:
+            try:
+                epoch = datetime.fromisoformat(
+                    str(stamp).replace("Z", "+00:00")).timestamp()
+            except (ValueError, AttributeError):
+                epoch = None
+        stamps.append(stamp)
+        epochs.append(epoch)
+    # The minimum usable series is 30 bars for the indicator maths — unless
+    # the caller explicitly asked for fewer (the mean-reversion fill price
+    # asks for 10), in which case the caller's own limit is the floor.
+    min_bars = min(30, limit) if (limit and limit > 0) else 30
+    if len(close) < min_bars:
+        return None
+    return {
+        'close': close,
+        'high': high,
+        'low': low,
+        'volume': volume,
+        'timestamps': stamps,
+        'last_bar_ts': epochs[-1] if epochs else None,
+        'last_bar_utc': stamps[-1] if stamps else None,
+        'timeframe': timeframe,
+        'bars_returned': len(close),
+    }
 
 
 def get_positions():
@@ -1297,6 +1557,15 @@ def analyze_symbol(symbol):
 
     current_price = close[-1]
 
+    # === STALE-BAR GUARD (2026-11-28) ===
+    # The newest bar is too old to act on (the series is frozen or the feed
+    # is dead).  The analysis is STILL returned: a held position must keep
+    # its exit path, and the entry decision is gated on this flag instead.
+    # The price-based exits fall back to the broker's live position quote
+    # when the series is stale, so a protective stop can never be blocked by
+    # a frozen price.
+    stale, stale_age = bars_are_stale(data, data.get("timeframe", "5Min"))
+
     # ATR-based stop loss (adaptive)
     atr_pct = (atr / current_price) * 100
 
@@ -1464,7 +1733,13 @@ def analyze_symbol(symbol):
         "confidence": confidence,
         "reasons": reasons,
         "buy_score": buy_score,
-        "sell_score": sell_score
+        "sell_score": sell_score,
+        # Stale-bar guard (2026-11-28): a stale series may not open a new
+        # position.  It never blocks a protective exit.
+        "stale": bool(stale),
+        "stale_age_seconds": stale_age,
+        "last_bar_ts": data.get("last_bar_ts"),
+        "last_bar_utc": data.get("last_bar_utc"),
     }
 
 
@@ -1509,6 +1784,10 @@ def save_position_state(positions):
             json.dump(out, f, indent=2)
     except Exception as e:
         print(f"   ⚠️ position state save failed: {e}")
+
+# The per-cycle journal the bot appends to.  It is a module constant so a
+# test can point it at a temp file instead of rewriting the LIVE artifact.
+V7_JOURNAL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "v7_journal.json")
 
 # === Pending exit orders — late-fill reconcile (2026-11-19) ===
 # An exit order can be left ALIVE at the exchange. place_order() polls
@@ -2199,8 +2478,25 @@ def check_exit(symbol, position, analysis=None):
     data = get_bars(symbol)
     close = None
     if data:
-        close = data['close']
-        current_price = close[-1]
+        # === STALE-BAR GUARD (2026-11-28) ===
+        # A stale series must never price a protective exit: the whole point
+        # of the fix is that a frozen price can no longer stand between a
+        # position and its stop.  The broker's position price (a live quote)
+        # is used instead, and the indicator exits are skipped because they
+        # need a fresh series.  The exit itself is NEVER blocked.
+        _stale, _age = bars_are_stale(data, data.get("timeframe", "5Min"))
+        if _stale:
+            current_price = position.get("current_price")
+            if not current_price:
+                # Last resort: the stale close.  Still better than no exit.
+                current_price = data['close'][-1]
+            print(f"   ⚠️ {symbol}: bar series is stale"
+                  f"{f' ({_age/60:.0f} min old)' if _age is not None else ''}"
+                  f" - exit priced from the broker quote"
+                  f"{'' if position.get('current_price') else ' (broker quote missing)'}")
+        else:
+            close = data['close']
+            current_price = close[-1]
     else:
         # Bars unavailable (transient API failure, thin volume, or a closed
         # session). Previously this returned (None, None) and the position's
@@ -2934,6 +3230,11 @@ def run_trading():
     """Main trading loop - runs continuously every LOOP_INTERVAL_MINUTES"""
     print("🚀 Starting V9 Trading Loop")
     print(f"   Checking every {LOOP_INTERVAL_MINUTES} minutes during market hours")
+    # Restart marker (2026-11-28 stale-bar fix).  Only the anchored-bar code
+    # can print this line, so it identifies a process running the new code.
+    print(f"🧭 BARS ANCHORED: newest bars only (window ends now-"
+          f"{BAR_FETCH_END_MARGIN_SECONDS//60}m); entries blocked when the "
+          f"newest bar is >{stale_threshold_seconds('5Min')//60}m old")
     # Startup marker for the late-fill reconcile (2026-11-19). An exit order
     # that is left live at the exchange fills AFTER its cycle, so the exit
     # bookkeeping is completed on the NEXT cycle by reconcile_pending_exits().
@@ -3192,7 +3493,12 @@ def do_trading_cycle():
             c = analysis['confidence']
             emoji = "🟢" if s == "BUY" else "🔴" if s == "SELL" else "⚪"
 
-            print(f"{emoji} {symbol}: ${analysis['price']:.2f} | RSI:{analysis['rsi']:.0f} Stoch:{analysis['stoch_rsi']:.0f} | {analysis['trend'][:4]} | {s}({c}%) | vol {analysis.get('volume_ratio', 1.0):.2f}")
+            # The bar timestamp travels with the line: the newest bar is the
+            # proof that the series is advancing (2026-11-28 stale-bar fix).
+            _bar_raw = str(analysis.get('last_bar_utc') or '?')
+            _bar = (_bar_raw[11:16] + "Z") if (len(_bar_raw) >= 16 and _bar_raw[4] == '-') else _bar_raw
+            _stale_tag = " | ⚠️ STALE BAR" if analysis.get("stale") else ""
+            print(f"{emoji} {symbol}: ${analysis['price']:.2f} | RSI:{analysis['rsi']:.0f} Stoch:{analysis['stoch_rsi']:.0f} | {analysis['trend'][:4]} | {s}({c}%) | vol {analysis.get('volume_ratio', 1.0):.2f} | bar {_bar}{_stale_tag}")
 
         # Check exits.  ``analysis`` is this cycle's analyze_symbol() result
         # for THIS symbol - reused here so the signal-reversal exit needs no
@@ -3337,6 +3643,18 @@ def do_trading_cycle():
         elif s == "BUY" and c >= optimal_conf:
             if symbol in positions:
                 print(f"   → Already owned")
+                continue
+
+            # === STALE-BAR GUARD (2026-11-28) ===
+            # A stale series (the newest bar is older than the threshold)
+            # can never open a NEW position: the price, the indicators and
+            # the VWAP it feeds are all computed from bars that are hours
+            # old.  Protective exits are NOT gated by this — they run above,
+            # in the exit branch, and are priced from the broker's live
+            # quote when the series is stale.
+            _stale_blocked, _stale_reason = stale_entry_block(analysis)
+            if _stale_blocked:
+                print(f"   → Skipped: {_stale_reason}")
                 continue
 
             # Account state and an authoritative market clock are mandatory
@@ -3577,7 +3895,7 @@ def do_trading_cycle():
 
     # Log
     try:
-        with open("/Users/amandaai/.openclaw/workspace/trading_bot/v7_journal.json", "a") as f:
+        with open(V7_JOURNAL_FILE, "a") as f:
             f.write(json.dumps({
                 "time": datetime.now().isoformat(),
                 "trades": trades,
