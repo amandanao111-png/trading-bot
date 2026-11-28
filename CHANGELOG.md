@@ -1,5 +1,59 @@
 # Changelog
 
+## [V9.2] — 2026-11-28 — Bar windows anchored in time + stale-bar guard
+
+### The problem
+`auto_trade.get_bars()` asked Alpaca for
+`/v2/stocks/{symbol}/bars?timeframe=5Min&limit=100` with **no start/end**.
+Alpaca applies `limit` from the **START** of the range, and the unanchored
+range is the current trading day — so once a session held more than 100
+five-minute bars the response was capped at the **first 100 bars of the day**
+and the newest bars were never returned. From ~12:20 ET the bot decided on a
+**frozen price** (SPY 709.33 against a 716.70 close, 1.0 % wrong) and every
+indicator derived from that series froze with it (RSI/Stoch identical for 7
+consecutive cycles). Entries **and** exits consumed that price, so a
+protective stop could not fire on a position that had already moved through it.
+
+The same defect killed two features outright: the unanchored 1-hour series
+never held 30 bars (mean reversion dead) and the unanchored daily series
+never held 30 bars (the market regime was permanently `SIDEWAYS` — 293 log
+lines, never once BULL or BEAR).
+
+### The fix
+- ✅ Every bar request is **anchored in time** (explicit `start`/`end` window ending just before
+  now) and the **newest `limit` bars** are taken from that window locally — `limit` alone is never
+  relied on again. A window that still overflows the API limit is narrowed and re-requested.
+- ✅ The free SIP plan refuses an `end` younger than 15 minutes (`403 … recent SIP data`): the window
+  ends at `now - 15 min` and a refusal is retried with a wider margin.
+- ✅ `get_bars()` reports the newest bar's timestamp; a series older than the stale threshold
+  (2 bar intervals + the 20-minute feed-delay allowance = **30 min** for 5-minute bars) is marked
+  **stale** and may never open a **new** position.
+- ✅ **The guard is not on the exit path**: on stale data the price-based exits (HARD_STOP,
+  TAKE_PROFIT, PARTIAL_TAKE, TRAILING_STOP, profit alerts) are priced from the **broker's live
+  position quote**, `REVERSE_SIGNAL` still fires, and the broker-side stop cancel/re-arm is
+  untouched. Only RSI_EXIT/MACD_EXIT are skipped (they need a fresh series).
+- ✅ The other call sites are anchored too: mean-reversion signal (1 h/100), mean-reversion fill
+  price (5 m/10), volatility adjustment (1 h/50), daily regime (1 d/50).
+
+### Numbers (live paper API, Fri 2026-11-25)
+| symbol | frozen bar/px (old) | newest bar/px (new) | real close | error |
+|---|---|---|---|---|
+| SPY | 12:15 ET 709.33 | 19:55 ET 720.43 | 717.83 | **+1.20 %** |
+| QQQ | 12:15 ET 622.33 | 19:55 ET 636.57 | 635.04 | **+2.04 %** |
+| SLV | 12:15 ET 35.91 | 19:55 ET 37.25 | 37.07 | **+3.23 %** |
+| GLD | 12:15 ET 321.34 | 19:55 ET 326.48 | 327.23 | **+1.83 %** |
+
+### Tests & restart
+- ✅ Suite **325 → 343 passed** (+18 offline tests in `test_stale_bar_guard.py`); no live runtime
+  artifact is rewritten by the suite
+- ✅ Committed `c0cf169`, pushed `16c3bb0..c0cf169`; service restarted (old PID 80749 → **61097**,
+  started after the code's mtime; `trades.err.log` md5 unchanged); broker still flat
+  (equity = cash = $139,165.95, 0 positions, 0 open orders)
+- ⚠️ **Behaviour changes to review before the next session**: mean-reversion entries can now be
+  placed (the path was dead twice over), the market regime can now be BULL/BEAR (it was permanently
+  SIDEWAYS), ATR volatility sizing is live, and the 5-minute series is a rolling 2-day window.
+  See `STALE_BAR_FIX_HANDOFF.md`.
+
 ## [V9.1] — 2026-11-14 — True P&L from the fill ledger
 
 ### The problem
