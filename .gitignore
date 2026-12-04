@@ -52,3 +52,6 @@ pending_exit_orders.json
 broker_fills.json
 broker_trades.json
 broker_ledger_last.json
+
+# scratch scripts moved out of the runtime path (see _scratch/README.md)
+_scratch/

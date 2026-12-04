@@ -37,13 +37,14 @@ README.md                 # This file
 CHANGELOG.md              # Version history
 ```
 
-**P&L source of truth:** `pnl_reconciled.py` only. The older `pnl_authoritative.py`,
-`pnl_truth_final.py`, `pnl_truth*.py`, `pnl_cash.py`, `pnl_daily.py`,
-`pnl_final.py`, `pnl_periods.py` and `pnl_weekly.py` are **superseded** — they
-mis-read Alpaca's API (`side=sell` misses `sell_short`, `status=='filled'` drops
-partially-filled cancellations, and `/v2/account/activities` rejects
-`page_size=1000`). They remain in the tree for reference only; do not quote
-their numbers.
+**P&L source of truth:** `pnl_reconciled.py` only (`pnl_by_symbol_check.py` is an
+independent second path over the raw fill ledger). The older
+`pnl_authoritative.py`, `pnl_truth_final.py`, `pnl_truth*.py`, `pnl_cash.py`,
+`pnl_daily.py`, `pnl_final.py`, `pnl_periods.py` and `pnl_weekly.py` are
+**superseded** — they mis-read Alpaca's API (`side=sell` misses `sell_short`,
+`status=='filled'` drops partially-filled cancellations, and
+`/v2/account/activities` rejects `page_size=1000`). They now live in
+`_scratch/` (git-ignored) for reference only; do not quote their numbers.
 
 ## 🎯 Quick Start
 
